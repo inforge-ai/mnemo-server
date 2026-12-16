@@ -66,6 +66,13 @@ def decisions(monkeypatch):
 
 
 @pytest.fixture
+def rule(monkeypatch):
+    def set_rule(r):
+        monkeypatch.setattr(settings, "relation_decision_rule", r)
+    return set_rule
+
+
+@pytest.fixture
 def mode(monkeypatch):
     def set_mode(m):
         monkeypatch.setattr(settings, "relation_mode", m)
@@ -184,11 +191,13 @@ async def test_enforce_replaces(client, agent, pool, mode, decisions):
         ("replaces", "relation_v2", new["id"], old["id"])
 
 
-async def test_enforce_older_over_newer_is_possibly_replaces(client, agent, pool, mode, decisions):
+@pytest.mark.parametrize("r, final", [("matrix", "review"), ("simple", "possibly_replaces")])
+async def test_enforce_older_over_newer_is_not_replaces(client, agent, pool, mode, decisions, rule, r, final):
     mode("enforce")
+    rule(r)
     old = (await _remember(client, agent, [_atom(OLD, D2, "day")]))["atoms"][0]
     new = (await _remember(client, agent, [_atom(NEW, D1, "day")]))["atoms"][0]
-    assert [x["relation"] for x in new["relations"]] == ["possibly_replaces"]
+    assert [x["relation"] for x in new["relations"]] == [final]
     d = (await _rows(pool, "SELECT guard_fired FROM relation_decisions WHERE new_atom_id = $1", UUID(new["id"])))[0]
     assert d["guard_fired"] == "date_order"
     assert (await _rows(pool, "SELECT status FROM atoms WHERE id = $1", UUID(old["id"])))[0]["status"] == "active"
@@ -243,8 +252,10 @@ async def test_model_ungrounded_scales_alpha_and_flags(client, agent, pool, mode
 
 # ── outage, budget, pending ─────────────────────────────────────────────────
 
-async def test_outage_stores_everything_pending(client, agent, pool, mode, monkeypatch):
+@pytest.mark.parametrize("r, final", [("matrix", "possibly_replaces"), ("simple", "replaces")])
+async def test_outage_stores_everything_pending(client, agent, pool, mode, monkeypatch, rule, r, final):
     mode("enforce")
+    rule(r)
     await _remember(client, agent, [_atom(OLD, D1, "day")])
 
     def down(state, questions):
@@ -263,9 +274,9 @@ async def test_outage_stores_everything_pending(client, agent, pool, mode, monke
     counts = await relation_service.process_pending(pool, FakeDecisions(script))
     assert counts == {"picked": 1, "decided": 1, "still_pending": 0}
     d = (await _rows(pool, "SELECT final_relation, attempts, guard_fired FROM relation_decisions"))[0]
-    # the new atom's kind stayed `unknown` (classification failed); the simple rule does not
-    # gate on kind, so the confident replaces stands
-    assert d["final_relation"] == "replaces" and d["attempts"] == 2
+    # the new atom's kind stayed `unknown` (classification failed): the matrix blocks the
+    # confident replaces (possibly_replaces); the simple rule does not gate on kind
+    assert d["final_relation"] == final and d["attempts"] == 2
 
 
 async def test_budget_exhausted_goes_pending(client, agent, pool, mode, monkeypatch):
@@ -383,14 +394,21 @@ async def test_annotate_conflict_opens_a_conflict_row_with_its_decision(client, 
     assert c[0]["decision_id"] == d["id"]
 
 
-@pytest.mark.parametrize("text, when, final, guard", [
-    ("Mira resting heart rate baseline is 54 [k:state] [r:replaces] [p:0.7]", D2, "possibly_replaces", "threshold"),
-    (NEW, datetime(2026, 11, 10), "possibly_replaces", "date_order"),
-    ("Mira pump uses 55 W [k:state] [r:conflict] [p:0.5]", D2, "possibly_conflict", "threshold"),
-    ("Mira's run was 5 km [k:observation] [r:same]", D2, "possibly_same", "same_observation"),
+@pytest.mark.parametrize("r, text, when, final, guard", [
+    ("simple", "Mira resting heart rate baseline is 54 [k:state] [r:replaces] [p:0.7]", D2, "possibly_replaces", "threshold"),
+    ("matrix", "Mira resting heart rate baseline is 54 [k:state] [r:replaces] [a] [c] [p:0.7]", D2, "possibly_replaces", "threshold"),
+    ("matrix", "Mira resting heart rate baseline is 54 [k:state] [r:replaces] [p:0.95]", D2, "possibly_replaces", "dagger"),
+    ("simple", NEW, datetime(2026, 11, 10), "possibly_replaces", "date_order"),
+    ("matrix", NEW, datetime(2026, 11, 10), "review", "date_order"),
+    ("simple", "Mira pump uses 55 W [k:state] [r:conflict] [p:0.5]", D2, "possibly_conflict", "threshold"),
+    ("matrix", "Mira pump uses 55 W [k:state] [r:conflict] [p:0.5]", D2, "possibly_conflict", "threshold"),
+    ("simple", "Mira's run was 5 km [k:observation] [r:same]", D2, "possibly_same", "same_observation"),
+    ("matrix", "Mira's run was 5 km [k:observation] [r:same]", D2, "possibly_same", "same_observation"),
 ])
-async def test_annotate_blocked_choices_are_possibly_edges(client, agent, pool, mode, decisions, text, when, final, guard):
+async def test_annotate_blocked_choices_are_possibly_edges(client, agent, pool, mode, decisions, rule, r, text, when, final,
+                                                           guard):
     mode("annotate")
+    rule(r)
     old_text = "Mira's run was 5 km [k:observation]" if "run" in text else OLD
     old = (await _remember(client, agent, [_atom(old_text, D1, "day")]))["atoms"][0]
     new = (await _remember(client, agent, [_atom(text, when, "day")]))["atoms"][0]
@@ -398,7 +416,7 @@ async def test_annotate_blocked_choices_are_possibly_edges(client, agent, pool, 
                      UUID(new["id"])))[0]
     assert (d["final_relation"], d["guard_fired"]) == (final, guard)
     e = (await _rows(pool, "SELECT edge_type FROM edges WHERE id = $1", d["edge_id"]))[0]
-    assert e["edge_type"] == final
+    assert e["edge_type"] == final                                    # review is an edge too (LINK_RELATIONS)
     assert not await _rows(pool, "SELECT 1 FROM conflicts")
     assert (await _status_and_conf(pool, old["id"]))["status"] == "active"
 
@@ -422,8 +440,10 @@ async def test_annotate_second_same_is_possibly_same(client, agent, pool, mode, 
     assert finals.count("same") == 1 and "possibly_same" in finals
 
 
-async def test_annotate_pending_worker_writes_the_edge(client, agent, pool, mode, monkeypatch):
+@pytest.mark.parametrize("r, final", [("matrix", "possibly_replaces"), ("simple", "replaces")])
+async def test_annotate_pending_worker_writes_the_edge(client, agent, pool, mode, monkeypatch, rule, r, final):
     mode("annotate")
+    rule(r)
     old = (await _remember(client, agent, [_atom(OLD, D1, "day")]))["atoms"][0]
 
     def down(state, questions):
@@ -434,7 +454,7 @@ async def test_annotate_pending_worker_writes_the_edge(client, agent, pool, mode
         await conn.execute("UPDATE relation_decisions SET created_at = now() - interval '1 hour'")
     assert (await relation_service.process_pending(pool, FakeDecisions(script)))["decided"] == 1
     d = (await _rows(pool, "SELECT final_relation, edge_id FROM relation_decisions"))[0]
-    assert d["final_relation"] == "replaces" and d["edge_id"]
+    assert d["final_relation"] == final and d["edge_id"]      # new kind unknown after the outage
     e = (await _rows(pool, "SELECT source_id, target_id, decided_by FROM edges WHERE id = $1", d["edge_id"]))[0]
     assert (str(e["source_id"]), str(e["target_id"]), e["decided_by"]) == (new["id"], old["id"], "relation_v2")
     assert (await _status_and_conf(pool, old["id"]))["status"] == "active"

@@ -43,8 +43,8 @@ v2 Phase 2 additions (relations decided on write):
 
 Phase 2 close:
   - every case runs under the decision rule MNEMO_FIXTURE_DECISION_RULE
-    ("simple", the default and the deployed rule | "matrix", the as-built rule
-    kept for replay); "xfail_at_rule": {rule: xfail} overrides "xfail"
+    ("matrix", the default and the deployed rule | "simple", selectable);
+    "xfail_at_rule": {rule: xfail} overrides "xfail"
   - the write-time cosine dedup is gone, so there is no dedup threshold
 
 Cases the current system fails carry "xfail": {"phase": ..., "fix": ...} and
@@ -82,7 +82,7 @@ pytestmark = [
 DEFAULT_REPEAT = int(os.environ.get("MNEMO_FIXTURE_REPEAT", "5"))
 STEP_FIELDS = ("remembered_on", "speaker", "addressee", "channel", "origin_class")
 RELATION_MODE = os.environ.get("MNEMO_FIXTURE_RELATION_MODE", "enforce")
-DECISION_RULE = os.environ.get("MNEMO_FIXTURE_DECISION_RULE", "simple")
+DECISION_RULE = os.environ.get("MNEMO_FIXTURE_DECISION_RULE", "matrix")
 
 
 def _xfail_mark(x: dict):

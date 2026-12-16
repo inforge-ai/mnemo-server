@@ -11,7 +11,18 @@ from datetime import datetime, timezone
 import pytest
 
 from mnemo.server.services import relations as r
-from mnemo.server.services.relations import Answers, Side, Thresholds, decide, replay
+from mnemo.server.services.relations import Answers, Side, Thresholds
+from mnemo.server.services.relations import decide as _decide
+from mnemo.server.services.relations import replay as _replay
+
+
+def decide(new, old, a, th=None):
+    """The simple rule is selectable, not the default: pin it when no thresholds are given."""
+    return _decide(new, old, a, th or Thresholds(rule="simple"))
+
+
+def replay(inputs, probs, th=None):
+    return _replay(inputs, probs, th or Thresholds(rule="simple"))
 
 D1 = datetime(2026, 11, 20, tzinfo=timezone.utc)
 D2 = datetime(2026, 11, 23, tzinfo=timezone.utc)
@@ -32,8 +43,9 @@ def ans(raw, p=0.95, change=0.0, attr=0.0, corr=0.0):
     return Answers(relation=probs, change=change, same_attribute=attr, correction=corr)
 
 
-def test_simple_is_the_default_rule():
-    assert Thresholds().rule == "simple"
+def test_matrix_is_the_default_rule():
+    """Phase 2 close: branch A on the weighted P_raw (Tom, 2026-12-16); simple stays selectable."""
+    assert Thresholds().rule == "matrix"
 
 
 def test_unknown_rule_is_refused():
@@ -66,12 +78,12 @@ def test_refines_below_threshold_is_unrelated():
 
 @pytest.mark.parametrize("raw", ("replaces", "same", "conflict", "refines"))
 def test_at_threshold_passes(raw):
-    th = Thresholds()
+    th = Thresholds(rule="simple")
     assert decide(side("state"), side("state", D1), ans(raw, p=th.for_relation(raw)), th).final == raw
 
 
 def test_thresholds_are_configurable():
-    assert decide(side("state"), side("state", D1), ans("replaces", p=0.6), Thresholds(replaces=0.5)).final == "replaces"
+    assert decide(side("state"), side("state", D1), ans("replaces", p=0.6), Thresholds(replaces=0.5, rule="simple")).final == "replaces"
 
 
 # ── the date-order guard ──

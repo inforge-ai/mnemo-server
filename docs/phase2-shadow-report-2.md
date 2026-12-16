@@ -35,11 +35,15 @@ Second cut of the shadow report, for the Phase 2 close (docs/mnemo-v2-phase2-clo
 | same | 36/49 | 0.735 | 9/9 | 1.000 | 27/36 | 0.750 |
 | conflict | 4/22 | 0.182 | 4/12 | 0.333 | 0/4 | 0.000 |
 
-**Branch B** (P_raw ≥ 0.70 and L ≥ 0.50): `decide()` is simplified to the raw choice at its threshold, the date-order guard and the single-event rule for `same`. The as-built matrix is kept as `MNEMO_RELATION_DECISION_RULE=matrix`, for replay.
+**Branch A applied (Tom, 2026-12-16), on the population-weighted P_raw.** The as-built matrix stays the decision rule (`MNEMO_RELATION_DECISION_RULE=matrix`, the default). Relations stay advisory links, and hiding by model decision is off the table. The simple rule is built and kept selectable (`MNEMO_RELATION_DECISION_RULE=simple`).
 
-**Caveat, stated and not acted on:** P_raw is computed as the spec defines it, on the judged pairs. The blocked stratum was sampled (98 of 216 raw-`replaces` blocked pairs judged) while every acted pair was judged. Weighted to the population (48 acted, 216 blocked), P_raw for `replaces` is **0.667** and L is 0.751, which is branch A's side of 0.70. The unweighted figure is two verdicts above the line. The spec says apply the first branch that fits and do not reinterpret, so branch B stands.
+**Why:** the spec's rule did not say whether P_raw is weighted. On the judged pairs, unweighted, P_raw is 0.710, which would be branch B. That figure is two verdicts above 0.70, and the sample is not proportional:
+- every acted pair was judged;
+- only 98 of the 216 raw-`replaces` blocked pairs were.
 
-In annotate mode this changes labels only: the matrix's extra blocks become `possibly_replaces` instead of `replaces`, and nothing is hidden either way. Setting `MNEMO_RELATION_DECISION_RULE=matrix` reverts it without a code change. The weighted figures for the other two:
+Weighted to the population (48 acted, 216 blocked), P_raw for `replaces` is **0.667** and L is 0.751. That is branch A's side of 0.70.
+
+Weighted figures for the other two relations:
 - `same`: P_raw 0.712, L 0.842.
 - `conflict`: P_raw 0.098.
 
@@ -47,8 +51,8 @@ In annotate mode this changes labels only: the matrix's extra blocks become `pos
 
 | rule | final `replaces` / wrong | final `same` / wrong | final `conflict` / wrong |
 |---|---|---|---|
-| as-built matrix (as recorded) | 47 / 4 | 9 / 0 | 12 / 8 |
-| simple (deployed) | 53 / 7 | 12 / 0 | 13 / 9 |
+| as-built matrix (as recorded; deployed) | 47 / 4 | 9 / 0 | 12 / 8 |
+| simple (selectable, not deployed) | 53 / 7 | 12 / 0 | 13 / 9 |
 
 - The 4 wrong `replaces` as recorded are all plan/plan or state/plan pairs with p ≥ 0.92.
 - No threshold was tuned.

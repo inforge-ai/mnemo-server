@@ -5,12 +5,12 @@ relation_decisions row (inputs + probabilities), so any decision can be
 replayed at other thresholds or under the other rule (`replay`).
 
 Two rules (Thresholds.rule):
-- "simple" (live since the Phase 2 close, branch B): the model's raw choice at
-  its probability threshold, the date-order guard for `replaces`, and the
-  single-event rule for `same` between two observations. Kind is otherwise a
-  stored label only.
-- "matrix": the as-built kind matrix and guards, kept for replaying the shadow
-  decisions.
+- "matrix" (the default and the deployed rule): the as-built kind matrix and
+  guards. The Phase 2 close applied branch A on the population-weighted P_raw
+  (Tom, 2026-12-16).
+- "simple" (selectable): the model's raw choice at its probability threshold,
+  the date-order guard for `replaces`, and the single-event rule for `same`
+  between two observations. Kind is otherwise a stored label only.
 
 Under both rules a blocked `same`, `replaces` or `conflict` is never recorded
 as `unrelated`: it becomes `possibly_same`, `possibly_replaces` or
@@ -105,7 +105,7 @@ class Thresholds:
     same_attribute: float = 0.50
     correction: float = 0.50
     kind: float = 0.60   # Tom, 2026-11-24
-    rule: str = "simple"   # one of RULES
+    rule: str = "matrix"   # one of RULES; matrix deployed (branch A, weighted P_raw), simple selectable
 
     def for_relation(self, rel: str) -> float:
         return getattr(self, rel)
@@ -183,7 +183,7 @@ def blocked(ans: Answers, th: Thresholds, raw: str, guard: str) -> Decision:
     return Decision("refines" if ans.p("refines") >= th.refines else "unrelated", guard, raw)
 
 
-# ── the simple rule (live; close spec branch B) ─────────────────────────────
+# ── the simple rule (selectable; close spec branch B) ────────────────────────
 
 def decide_simple(new: Side, old: Side, ans: Answers, th: Thresholds) -> Decision:
     raw = ans.raw
@@ -198,7 +198,7 @@ def decide_simple(new: Side, old: Side, ans: Answers, th: Thresholds) -> Decisio
     return Decision(raw, None, raw)
 
 
-# ── the as-built matrix rule (replay only) ──────────────────────────────────
+# ── the as-built matrix rule (default; deployed) ────────────────────────────
 
 def _cell_guard(raw: str, cond: str | None, new_kind: str, old_kind: str, new: Side, old: Side,
                 ans: Answers, th: Thresholds) -> str | None:

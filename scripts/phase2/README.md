@@ -99,14 +99,15 @@ Deployed without migration 012. Since then new lifecycle edges carry `decided_by
 
 ## 9. Deploy 3 (Phase 2 close, 2026-12-16): annotate
 
-Relations become edges; nothing is hidden, merged or superseded by a model decision. A blocked same / replaces / conflict is stored as `possibly_*`. The write-time 0.97 dedup is gone (code), the legacy lifecycle detector is off, recall shows `superseded_by` / `possibly_superseded_by` / `same_as` / `conflicts_with`. Not between 23:45 and 00:10 UTC; no store in flight.
+Relations become edges; nothing is hidden, merged or superseded by a model decision. The decision rule stays the as-built matrix (branch A); the simple rule is selectable. A blocked same / replaces / conflict is stored as `possibly_*`. The write-time 0.97 dedup is gone (code), the legacy lifecycle detector is off, recall shows `superseded_by` / `possibly_superseded_by` / `same_as` / `conflicts_with`. Not between 23:45 and 00:10 UTC; no store in flight.
 
 ```bash
 pg_dump -Fc "$DB" -f ~/backups/mnemo-prod-2026-12-16-pre-annotate.dump && pg_restore -l ~/backups/mnemo-prod-2026-12-16-pre-annotate.dump | wc -l
 UV_FROZEN=1 uv run mnemo migrate --dry-run --database-url "$DB"   # expect: Pending: 013_annotate
 UV_FROZEN=1 uv run mnemo migrate --database-url "$DB"
 scripts/deploy/image_tags.sh pre
-# .env: MNEMO_RELATION_MODE=annotate, MNEMO_LIFECYCLE_DETECTION_ENABLED=false, MNEMO_RECALL_HIDE_SUPERSEDED=false;
+# .env: MNEMO_RELATION_MODE=annotate, MNEMO_RELATION_DECISION_RULE=matrix (branch A, Tom 2026-12-16),
+#       MNEMO_LIFECYCLE_DETECTION_ENABLED=false, MNEMO_RECALL_HIDE_SUPERSEDED=false;
 #       remove MNEMO_DUPLICATE_SIMILARITY_THRESHOLD (the setting no longer exists)
 BUILD_COMMIT=$(git rev-parse --short HEAD) docker compose build mnemo-server
 docker compose up -d mnemo-server

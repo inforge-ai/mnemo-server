@@ -142,9 +142,10 @@ class Settings(BaseSettings):
     relation_threshold_same_attribute: float = 0.50
     relation_threshold_correction: float = 0.50
     kind_threshold: float = 0.60              # Tom, 2026-11-24
-    # relations.decide rule: simple (raw choice at its threshold + date order + single-event
-    # same; Phase 2 close, branch B) | matrix (as built; kept for replay).
-    relation_decision_rule: Literal["simple", "matrix"] = "simple"
+    # relations.decide rule: matrix (as built; the Phase 2 close applied branch A on the
+    # population-weighted P_raw, Tom 2026-12-16) | simple (raw choice at its threshold +
+    # date order + single-event same; selectable).
+    relation_decision_rule: Literal["simple", "matrix"] = "matrix"
     grounding_model_cutoff: float = 0.09      # Jev grounding p below this → flag model_ungrounded
     # Logging
     log_level: str = "INFO"

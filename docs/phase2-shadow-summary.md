@@ -1,3 +1,5 @@
+> **Superseded (2026-12-16):** the Phase 2 close is in [phase2-close-report.md](phase2-close-report.md), with the re-cut tables in [phase2-shadow-report-2.md](phase2-shadow-report-2.md). This summary is the G3 stage-1 snapshot and is kept as it was.
+
 # Phase 2 shadow: summary for G3 (stage 1)
 
 1. **Cut-off** 2026-12-02 14:45 UTC. **Window** from 2026-11-25 12:03 UTC (7.1 days). **Pairs decided:** 1,549 distinct (1,574 rows). **Verdicts received:** 0.
