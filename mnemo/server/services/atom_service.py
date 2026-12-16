@@ -56,34 +56,6 @@ def _atom_row_to_dict(row: asyncpg.Record) -> dict:
     return dict(row)
 
 
-async def _check_duplicate(
-    conn: asyncpg.Connection,
-    agent_id: UUID,
-    embedding: list[float],
-    atom_type: str = "semantic",
-) -> asyncpg.Record | None:
-    """Return the most similar existing active atom of the same type if similarity > threshold."""
-    threshold = settings.duplicate_similarity_threshold
-    row = await conn.fetchrow(
-        """
-        SELECT id, confidence_alpha, confidence_beta,
-               1 - (embedding <=> $1::vector) AS similarity
-        FROM atoms
-        WHERE agent_id = $2
-          AND is_active = true
-          AND atom_type = $4
-          AND 1 - (embedding <=> $1::vector) > $3
-        ORDER BY embedding <=> $1::vector ASC
-        LIMIT 1
-        """,
-        embedding,
-        agent_id,
-        threshold,
-        atom_type,
-    )
-    return row
-
-
 MERGE_CEILING = 1000.0
 
 
@@ -113,37 +85,6 @@ def bayesian_merge_damped(
     return new_alpha, new_beta
 
 
-async def _merge_duplicate(
-    conn: asyncpg.Connection,
-    existing_id: UUID,
-    existing_alpha: float,
-    existing_beta: float,
-    incoming_alpha: float,
-    incoming_beta: float,
-) -> None:
-    """Damped Bayesian update: add evidence from the incoming atom into the existing one.
-
-    See bayesian_merge_damped for the math. The update is persisted immediately
-    and reflected in the next recall via effective_confidence().
-    """
-    new_alpha, new_beta = bayesian_merge_damped(
-        existing_alpha, existing_beta, incoming_alpha, incoming_beta,
-    )
-    await conn.execute(
-        """
-        UPDATE atoms
-        SET confidence_alpha = $1,
-            confidence_beta  = $2,
-            last_accessed    = now(),
-            access_count     = access_count + 1
-        WHERE id = $3
-        """,
-        new_alpha,
-        new_beta,
-        existing_id,
-    )
-
-
 async def _insert_atom(
     conn: asyncpg.Connection,
     agent_id: UUID,
@@ -158,7 +99,7 @@ async def _insert_atom(
     verification: dict | None = None,
     rel: dict | None = None,
 ) -> asyncpg.Record:
-    """`rel` (Phase 2): kind, kind_p, kind_probs, valid_from (None = the store time),
+    """`rel` (Phase 2): kind, kind_p, valid_from (None = the store time),
     date_precision, date_basis. Without it the migration defaults apply."""
     half_life = HALF_LIVES.get(atom.atom_type, 30.0)
     rel = rel or {}
@@ -170,11 +111,11 @@ async def _insert_atom(
             source_type, source_ref,
             domain_tags, decay_half_life_days, decay_type, decomposer_version,
             remembered_on, source_id, source_quote, verification,
-            kind, kind_p, valid_from, date_precision, date_basis, kind_probs
+            kind, kind_p, valid_from, date_precision, date_basis
         ) VALUES ($1,$2,$3,$4,$5::vector,$6,$7,$8,$9,$10,$11,'exponential',$12,$13,$14,$15,$16,
                   COALESCE($17, 'unknown'), $18,
                   CASE WHEN $21::text IS NULL THEN NULL ELSE COALESCE($19, now()) END,
-                  COALESCE($20, 'unknown'), $21, $22::jsonb)
+                  COALESCE($20, 'unknown'), $21)
         RETURNING
             id, agent_id, atom_type, text_content, structured,
             confidence_alpha, confidence_beta,
@@ -203,7 +144,6 @@ async def _insert_atom(
         source_quote,
         json.dumps(verification) if verification is not None else None,
         rel.get("kind"), rel.get("kind_p"), rel.get("valid_from"), rel.get("date_precision"), rel.get("date_basis"),
-        json.dumps(rel["kind_probs"]) if rel.get("kind_probs") else None,
     )
     return row
 
@@ -566,8 +506,10 @@ async def persist_atoms(
     note_date: datetime | None = None,
 ) -> dict:
     """Write a prepared store. The caller wraps this in ONE transaction:
-    dedup checks, inserts, source_merges, edges and usage rows commit or
-    roll back together.
+    inserts, edges, relation rows and usage rows commit or roll back together.
+    Every prepared atom becomes a new atom: the write-time cosine dedup was
+    removed at the Phase 2 close (it discarded the new text);
+    `duplicates_merged` stays in the result for API compatibility and is 0.
 
     Returns {"atoms": [store item], "atoms_created", "duplicates_merged",
     "edges_created", "new_atom_ids"}."""
@@ -597,8 +539,7 @@ async def persist_atoms(
     from . import relation_service
     req_dates = SimpleNamespace(remembered_on=note_date)
     enforce = plan is not None and plan.mode == "enforce"
-    index_ids: list[UUID | None] = []          # per prepared atom: new atom id (None if dedup-merged)
-    dedup_targets: list[UUID | None] = []
+    index_ids: list[UUID] = []                 # per prepared atom: its new atom id
     alpha_beta: list[tuple[float, float]] = []
 
     for i, p in enumerate(prepared.atoms):
@@ -610,55 +551,27 @@ async def persist_atoms(
             if "model_ungrounded" not in p.flags:
                 p.flags.append("model_ungrounded")
         alpha_beta.append((p.alpha, p.beta))
-        # Arc atoms are synthetic summaries — never deduplicate them against
-        # their component sentences (their embeddings overlap by design).
-        # Enforce mode: the relation decision (`same`) replaces the 0.97 merge.
-        duplicate = None if cand.source_type == "arc" or enforce else await _check_duplicate(
-            conn, agent_id, p.embedding, cand.atom_type,
+        structured = {"subject": cand.subject} if cand.subject else {}
+        atom = DecomposedAtom(
+            text=cand.text, atom_type=cand.atom_type,
+            confidence_alpha=p.alpha, confidence_beta=p.beta,
+            structured=structured, source_type=cand.source_type,
+            remembered_on=cand.remembered_on,
         )
-        if duplicate:
-            await _merge_duplicate(
-                conn, duplicate["id"], duplicate["confidence_alpha"], duplicate["confidence_beta"],
-                p.alpha, p.beta,
-            )
-            row = await _get_atom_row(conn, duplicate["id"], agent_id)
-            if source_id is not None:
-                await conn.execute(
-                    """
-                    INSERT INTO source_merges (source_id, atom_id, source_quote)
-                    VALUES ($1, $2, $3) ON CONFLICT DO NOTHING
-                    """,
-                    source_id, duplicate["id"], cand.source_quote,
-                )
-            stored_ids.append(duplicate["id"])
-            stored_embeddings.append(p.embedding)
-            items.append(_store_item(row, cand.source_quote, merged=True, flags=p.flags))
-            index_ids.append(None)
-            dedup_targets.append(duplicate["id"])
-            duplicates_merged += 1
-        else:
-            structured = {"subject": cand.subject} if cand.subject else {}
-            atom = DecomposedAtom(
-                text=cand.text, atom_type=cand.atom_type,
-                confidence_alpha=p.alpha, confidence_beta=p.beta,
-                structured=structured, source_type=cand.source_type,
-                remembered_on=cand.remembered_on,
-            )
-            row = await _insert_atom(
-                conn, agent_id, atom, p.embedding, domain_tags, cand.source_type,
-                decomposer_version=prepared.version or "unknown",
-                source_id=source_id, source_quote=cand.source_quote,
-                verification={**grounding.verification_record(p.flags, p.band_downgraded),
-                              **fields["verification_extra"]},
-                rel=fields,
-            )
-            index_ids.append(row["id"])
-            dedup_targets.append(None)
-            stored_ids.append(row["id"])
-            stored_embeddings.append(p.embedding)
-            items.append(_store_item(row, cand.source_quote, merged=False, flags=p.flags))
-            new_atom_indices.append(len(stored_ids) - 1)
-            atoms_created += 1
+        row = await _insert_atom(
+            conn, agent_id, atom, p.embedding, domain_tags, cand.source_type,
+            decomposer_version=prepared.version or "unknown",
+            source_id=source_id, source_quote=cand.source_quote,
+            verification={**grounding.verification_record(p.flags, p.band_downgraded),
+                          **fields["verification_extra"]},
+            rel=fields,
+        )
+        index_ids.append(row["id"])
+        stored_ids.append(row["id"])
+        stored_embeddings.append(p.embedding)
+        items.append(_store_item(row, cand.source_quote, merged=False, flags=p.flags))
+        new_atom_indices.append(len(stored_ids) - 1)
+        atoms_created += 1
 
     edges_created = await _create_similarity_edges(conn, stored_ids, stored_embeddings)
 
@@ -691,7 +604,7 @@ async def persist_atoms(
     relation_counts: dict = {}
     if plan is not None:
         rel = await relation_service.persist_relations(
-            conn, agent_id, plan, index_ids, dedup_targets, source_id, store_id, alpha_beta)
+            conn, agent_id, plan, index_ids, source_id, store_id, alpha_beta)
         for i, entries in enumerate(rel["relations"]):
             items[i]["relations"] = entries
         relations_pending = rel["pending"]
@@ -757,29 +670,17 @@ async def store_explicit(
         alpha, beta = (4.0, 2.0)
 
     embedding = await encode(text_content)
-    duplicate = await _check_duplicate(conn, agent_id, embedding, atom_type)
-
-    if duplicate:
-        await _merge_duplicate(
-            conn,
-            duplicate["id"],
-            duplicate["confidence_alpha"],
-            duplicate["confidence_beta"],
-            alpha,
-            beta,
-        )
-        row = await _get_atom_row(conn, duplicate["id"], agent_id)
-    else:
-        from ..decomposer import DecomposedAtom
-        atom = DecomposedAtom(
-            text=text_content,
-            atom_type=atom_type,
-            confidence_alpha=alpha,
-            confidence_beta=beta,
-            structured=structured,
-            remembered_on=remembered_on,
-        )
-        row = await _insert_atom(conn, agent_id, atom, embedding, domain_tags, source_type, source_ref)
+    # No write-time dedup (removed at the Phase 2 close): the atom is always new.
+    from ..decomposer import DecomposedAtom
+    atom = DecomposedAtom(
+        text=text_content,
+        atom_type=atom_type,
+        confidence_alpha=alpha,
+        confidence_beta=beta,
+        structured=structured,
+        remembered_on=remembered_on,
+    )
+    row = await _insert_atom(conn, agent_id, atom, embedding, domain_tags, source_type, source_ref)
 
     return _row_to_atom_response(row)
 
@@ -982,6 +883,7 @@ async def retrieve(
         await _attach_hidden_by(conn, all_atoms)
     all_atoms = await _attach_conflict_partners(conn, agent_id, all_atoms)
     await _attach_lifecycle_edges(conn, all_atoms)
+    await attach_annotations(conn, all_atoms)
     return {
         "atoms": all_atoms,
         "total_retrieved": len(all_atoms),
@@ -1029,6 +931,47 @@ async def _attach_hidden_by(conn: asyncpg.Connection, atoms: list[dict]) -> None
     for a in atoms:
         if a["id"] in by:
             a["hidden_by"] = by[a["id"]]
+
+
+V2_DECIDERS = ("relation_v2", "relation_v2_backfill", "agent")
+
+
+async def attach_annotations(conn: asyncpg.Connection, atoms: list[dict]) -> None:
+    """Phase 2 close: each atom gains superseded_by, possibly_superseded_by,
+    same_as and conflicts_with (lists of atom ids) from live v2 edges, where
+    any exist. Read-only; filters nothing."""
+    ids = list({a["id"] for a in atoms})
+    if not ids:
+        return
+    rows = await conn.fetch(
+        """
+        SELECT source_id, target_id, edge_type FROM edges
+        WHERE retired_at IS NULL AND decided_by = ANY($2::text[])
+          AND edge_type IN ('replaces', 'possibly_replaces', 'same', 'conflict')
+          AND (source_id = ANY($1) OR target_id = ANY($1))
+        ORDER BY created_at, id
+        """,
+        ids, list(V2_DECIDERS),
+    )
+    ann: dict = {}
+
+    def add(atom_id, key, other):
+        lst = ann.setdefault(atom_id, {}).setdefault(key, [])
+        if other not in lst:
+            lst.append(other)
+
+    for r in rows:
+        src, tgt, et = r["source_id"], r["target_id"], r["edge_type"]
+        if et == "replaces":
+            add(tgt, "superseded_by", src)
+        elif et == "possibly_replaces":
+            add(tgt, "possibly_superseded_by", src)
+        else:
+            key = "same_as" if et == "same" else "conflicts_with"
+            add(src, key, tgt)
+            add(tgt, key, src)
+    for a in atoms:
+        a.update(ann.get(a["id"], {}))
 
 
 async def _attach_conflict_partners(conn: asyncpg.Connection, agent_id: UUID, atoms: list[dict]) -> list[dict]:
@@ -1180,6 +1123,7 @@ async def recent(
     atoms = [_row_to_atom_response(r) for r in rows]
     if include_superseded:
         await _attach_hidden_by(conn, atoms)
+    await attach_annotations(conn, atoms)
     return atoms
 
 

@@ -264,6 +264,20 @@ async def run_store(pool: asyncpg.Pool, src: StoreSource) -> dict:
     if plan is not None:
         timings.update({f"relations_{k}": v for k, v in plan.timings_ms.items()})
     timings["persist"] = round((time.monotonic() - t_persist) * 1000)
+    try:
+        async with pool.acquire() as conn:
+            await conn.execute(
+                """
+                INSERT INTO store_timings (store_id, agent_id, atoms_created, relation_mode, budget_exhausted, timings_ms)
+                VALUES ($1, $2, $3, $4, $5, $6::jsonb)
+                ON CONFLICT (store_id) DO UPDATE SET created_at = now(), atoms_created = EXCLUDED.atoms_created,
+                    relation_mode = EXCLUDED.relation_mode, budget_exhausted = EXCLUDED.budget_exhausted,
+                    timings_ms = EXCLUDED.timings_ms
+                """,
+                src.store_id, src.agent_id, result["atoms_created"], plan.mode if plan else "off",
+                bool(plan and plan.budget_exhausted), json.dumps(timings))
+    except Exception:          # timings are telemetry: never fail a stored store over them
+        logger.exception("store %s: store_timings write failed", src.store_id)
     # Ids, counts and timings only — no text (spec rule 3).
     logger.info(
         "store_complete",
@@ -372,3 +386,27 @@ async def sweep_stuck_jobs(pool: asyncpg.Pool) -> int:
     if n:
         logger.warning("marked %d stuck store job(s) as failed", n)
     return n
+
+
+# ── store_failures expiry (Phase 2 close, item 7) ───────────────────────────
+
+async def expire_store_failures(pool: asyncpg.Pool, days: int | None = None) -> int:
+    """Delete store_failures rows older than `days` (default: the setting). Nothing else."""
+    days = settings.store_failures_retention_days if days is None else days
+    async with pool.acquire() as conn:
+        result = await conn.execute(
+            "DELETE FROM store_failures WHERE created_at < now() - make_interval(days => $1)", days)
+    n = int(result.split()[-1]) if result.startswith("DELETE") else 0
+    logger.info("store_failures_expired", extra={"event": "store_failures_expired", "deleted": n, "days": days})
+    return n
+
+
+async def store_failures_expiry_loop(pool: asyncpg.Pool) -> None:
+    """Daily: expire old store_failures rows. First run shortly after startup."""
+    await asyncio.sleep(60)
+    while True:
+        try:
+            await expire_store_failures(pool)
+        except Exception:
+            logger.exception("store_failures expiry failed")
+        await asyncio.sleep(settings.store_failures_expiry_interval_seconds)

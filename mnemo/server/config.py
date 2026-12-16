@@ -47,8 +47,10 @@ class Settings(BaseSettings):
     # v2 Phase 0: refuse to start when migrations/*.sql has unapplied files.
     # Apply them with `mnemo migrate`.
     require_migrations: bool = True
-    duplicate_similarity_threshold: float = 0.90
     cross_call_edge_threshold: float = 0.55
+    # store_failures rows older than this are deleted by a daily job (Phase 2 close, item 7).
+    store_failures_retention_days: int = 30
+    store_failures_expiry_interval_seconds: float = 86400.0
 
     # Graph-aware recall (Ticket 2, Phase 1): after vector top-k, expand
     # 1-hop along edges and rescore as source_score * edge_weight * discount.
@@ -121,8 +123,10 @@ class Settings(BaseSettings):
     decision_request_timeout_seconds: float = 1.5
     decision_retries: int = 2
     openrouter_api_key: str | None = None
-    # Relation decisions (docs/phase2-design.md §3–§5). off | shadow | enforce.
-    relation_mode: Literal["off", "shadow", "enforce"] = "off"
+    # Relation decisions (docs/phase2-design.md §3–§5). off | shadow | annotate | enforce.
+    # annotate (Phase 2 close): decision rows, v2 edges and conflicts rows; never
+    # changes an atom's status or confidence and merges nothing.
+    relation_mode: Literal["off", "shadow", "annotate", "enforce"] = "off"
     relation_k: int = 5
     relation_k_large: int | None = None        # smaller k for large stores (proposal; off by default)
     relation_large_store_atoms: int = 20       # a store with more atoms than this uses relation_k_large
@@ -138,11 +142,9 @@ class Settings(BaseSettings):
     relation_threshold_same_attribute: float = 0.50
     relation_threshold_correction: float = 0.50
     kind_threshold: float = 0.60              # Tom, 2026-11-24
-    # Kind matrix (relations.MATRICES). state_rule_symmetric is a G3 candidate (Tom, 2026-11-25);
-    # production stays as_built until G3.
-    relation_matrix: Literal["as_built", "state_rule_symmetric"] = "as_built"
-    # argmax (as built) | marginal: sum over both kind distributions (G3 candidate, Tom 2026-11-25).
-    relation_kind_rule: Literal["argmax", "marginal"] = "argmax"
+    # relations.decide rule: simple (raw choice at its threshold + date order + single-event
+    # same; Phase 2 close, branch B) | matrix (as built; kept for replay).
+    relation_decision_rule: Literal["simple", "matrix"] = "simple"
     grounding_model_cutoff: float = 0.09      # Jev grounding p below this → flag model_ungrounded
     # Logging
     log_level: str = "INFO"

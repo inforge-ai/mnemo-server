@@ -28,6 +28,8 @@ class DecisionResult:
     model: str | None = None                 # model that answered (None if none did)
     latency_ms: int = 0                      # wall time across all attempts
     cost: float | None = None                # usage.cost of the successful request
+    input_tokens: int | None = None          # usage.input_tokens of the successful request
+    output_tokens: int | None = None         # usage.output_tokens of the successful request
     attempts: int = 0                        # HTTP requests sent, all models
     error: str | None = None                 # plain reason when answers is None
     errors: list[str] = field(default_factory=list)   # one per failed attempt

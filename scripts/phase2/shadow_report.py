@@ -21,10 +21,11 @@ from datetime import datetime
 import asyncpg
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", ".."))
-from mnemo.server.services.relations import KINDS, RELATIONS, Thresholds, cell, replay  # noqa: E402
+from mnemo.server.services.relations import FINAL, KINDS, RELATIONS, Thresholds, cell, replay  # noqa: E402
 
 SINCE = datetime.fromisoformat("2026-11-25T12:03:00+00:00")
-CUT = datetime.fromisoformat("2026-12-02T14:45:00+00:00")
+CUT = datetime.fromisoformat("2026-12-02T14:45:00+00:00")   # first report; --cut overrides
+WEEK1 = datetime.fromisoformat("2026-12-02T14:45:00+00:00")  # end of the first report's window
 FINALS = ("same", "replaces", "refines", "conflict", "unrelated", "review", "pending")
 WRONG = ("b5cec0b3-010b-4a35-bed8-ce4f8bf3595a", "d8589da9", "823680ee")  # Tom's two confirmed-wrong pairs
 TH = Thresholds()
@@ -59,12 +60,17 @@ def stats(xs):
 
 
 async def main(a):
+    global CUT
+    if a.cut:
+        CUT = datetime.fromisoformat(a.cut)
     conn = await asyncpg.connect(a.database_url, server_settings={"default_transaction_read_only": "on"})
     tx = conn.transaction(isolation="repeatable_read", readonly=True)
     await tx.start()
     f, fv = conn.fetch, conn.fetchval
     W = "created_at >= $1 AND created_at < $2"
     ext = [json.loads(x) for x in open(os.path.expanduser(a.log_extract))]
+    # the extract may cover the whole container log: keep timed events inside the window
+    ext = [e for e in ext if "timestamp" not in e or SINCE <= datetime.fromisoformat(e["timestamp"]) < CUT]
     stores = [e for e in ext if e["event"] == "store_complete"]
     checks = [e for e in ext if e["event"] == "lifecycle_check"]
     agents = {r["id"]: r["name"] for r in await f("SELECT id, name FROM agents")}
@@ -114,14 +120,14 @@ async def main(a):
 
     h("2. Volume and coverage")
     jobs = await f(f"SELECT agent_id, created_at::date d, status, created_at, completed_at FROM store_jobs WHERE {W}", SINCE, CUT)
-    atoms = await f(f"""SELECT a.id, a.agent_id, a.created_at::date d, a.kind, a.kind_p, a.verification, a.confidence_alpha ca,
+    atoms = await f(f"""SELECT a.id, a.agent_id, a.created_at, a.created_at::date d, a.kind, a.kind_p, a.verification, a.confidence_alpha ca,
         a.confidence_beta cb, COALESCE(s.origin_class,'unspecified') origin, a.date_precision
         FROM atoms a LEFT JOIN sources s ON s.id=a.source_id WHERE a.{W.replace(' AND ', ' AND a.')}""", SINCE, CUT)
     asked = defaultdict(int)
     for d in live:
         if d["new_atom_id"]:
             asked[d["new_atom_id"]] += 1
-    keys = sorted({(r["d"], r["agent_id"]) for r in atoms} | {(r["d"], r["agent_id"]) for r in jobs}, key=str)
+    keys = sorted({(r["d"], r["agent_id"]) for r in atoms} | {(r["d"], r["agent_id"]) for r in jobs}, key=lambda k: (k[0], agents.get(k[1], "?")))
     table(("day", "agent", "stores", "atoms", "atoms with a relation check"), [
         (d, agents.get(g, "?"), sum(r["d"] == d and r["agent_id"] == g for r in jobs),
          sum(r["d"] == d and r["agent_id"] == g for r in atoms),
@@ -241,6 +247,48 @@ async def main(a):
     print(f"\nOverall same category: {tot} of {len(both)} ({pct(tot, len(both))}). Where at least one side found a relation: "
           f"{sum(d['final_relation'] in MAP[l] for l, d in rel)} of {len(rel)} ({pct(sum(d['final_relation'] in MAP[l] for l, d in rel), len(rel))}).")
 
+    if CUT > WEEK1:
+        h("4b. First week against the later period")
+        def period(lo, hi):
+            L = [d for d in live if lo <= d["created_at"] < hi]
+            B = [(l, d) for l, d in both.values() if lo <= d["created_at"] < hi]
+            S = [s for s in stores if lo <= datetime.fromisoformat(s["timestamp"]) < hi]
+            rc = lambda r: sum(d["raw_choice"] == r for d in L)
+            fc = lambda r: sum(d["final_relation"] == r for d in L)
+            blocked = lambda r: pct(sum(d["final_relation"] != r for d in L if d["raw_choice"] == r), rc(r))
+            ok = sum(d["final_relation"] in MAP[l] for l, d in B)
+            mix = Counter(d["agent"] for d in L)
+            return [
+                sum(lo <= r["created_at"] < hi for r in jobs), sum(lo <= r["created_at"] < hi for r in atoms), len(L),
+                f"{rc('replaces')} / {fc('replaces')}", blocked("replaces"),
+                f"{rc('same')} / {fc('same')}", blocked("same"),
+                f"{rc('conflict')} / {fc('conflict')}", blocked("conflict"),
+                f"{sum(bool(d['inputs'].get('retried')) for d in L)} ({pct(sum(bool(d['inputs'].get('retried')) for d in L), len(L))})",
+                f"{ok} of {len(B)} ({pct(ok, len(B))})",
+                ", ".join(f"{k} {pct(n, len(L))}" for k, n in mix.most_common()),
+                f"{sum(bool(s['relation_budget_exhausted']) for s in S)} of {len(S)}"]
+        cols = [period(SINCE, WEEK1), period(WEEK1, CUT), period(SINCE, CUT)]
+        names = ("stores (store_jobs)", "atoms created", "decision rows", "raw / final replaces", "raw replaces blocked",
+                 "raw / final same", "raw same blocked", "raw / final conflict", "raw conflict blocked",
+                 "rows that went pending", "same category as legacy", "agent mix of decision rows", "stores with budget exhausted (logged)")
+        table(("measure", f"week 1 (to {WEEK1:%m-%d %H:%M})", f"later (to {CUT:%m-%d %H:%M})", "total"),
+              [(n, *(c[i] for c in cols)) for i, n in enumerate(names)])
+        h("4c. Agent coverage per week (stores / atoms)")
+        from datetime import timedelta
+        wk = []
+        lo = SINCE
+        while lo < CUT:
+            wk.append((lo, min(CUT, lo + timedelta(days=7))))
+            lo += timedelta(days=7)
+        rows = []
+        for gid, nm in sorted(agents.items(), key=lambda x: x[1]):
+            cells = [f"{sum(r['agent_id'] == gid and a_ <= r['created_at'] < b_ for r in jobs)} / "
+                     f"{sum(r['agent_id'] == gid and a_ <= r['created_at'] < b_ for r in atoms)}" for a_, b_ in wk]
+            rows.append((nm, *cells))
+        table(("agent", *(f"{a_:%m-%d} to {b_:%m-%d}" for a_, b_ in wk)), rows)
+        last = await f("SELECT agent_id, max(created_at) t FROM store_jobs WHERE created_at < $1 GROUP BY 1", CUT)
+        print("\nLast store before the cut-off, per agent:", {agents.get(r["agent_id"], "?"): f"{r['t']:%F}" for r in sorted(last, key=lambda r: r["t"])})
+
     h("5. The 15 Phase 1 pairs (stored rows of 2026-11-25)")
     table(("decision id", "legacy edge id", "legacy", "new atom", "old atom", "kinds", "raw", "final", "guard", "relation probabilities", "change / same_attr"), [
         (d["id"], d["inputs"]["legacy_edge_id"], d["inputs"]["legacy_edge_type"], str(d["new_atom_id"])[:8], str(d["old_atom_id"])[:8],
@@ -311,15 +359,21 @@ async def main(a):
         print(f"- `{t}`: rows {r['n']}, applied {r['ap']}, reverted {r['rv']}, applied {r['lo']:%F %T} to {r['hi']:%F %T} UTC")
     print(f"- legacy `supersedes` edges re-decided: {len(back)} of {await fv('SELECT count(*) FROM edges WHERE edge_type=$1 AND decided_by=$2', 'supersedes', 'legacy_lifecycle')} tagged legacy_lifecycle")
 
-    h("Replay (no model calls; matrix and kind threshold)")
+    h("Replay (no model calls; decision rule and kind threshold; possibly_* labels)")
     R = [d for d in live if d["final_relation"] != "pending" and d["probabilities"]]
+    RF = [x for x in FINAL if x != "pending"]
     rows = []
-    for m in ("as_built", "state_rule_symmetric"):
-        for k in (.5, .6, .7):
-            th = Thresholds(kind=k, matrix=m)
-            o = [replay(d["inputs"], d["probabilities"], th).final for d in R]
-            rows.append((m, k, *(Counter(o)[x] for x in FINALS[:-1]), sum(x != d["final_relation"] for x, d in zip(o, R))))
-    table(("matrix", "kind threshold", *FINALS[:-1], "differs from recorded"), rows)
+    for rule in ("matrix", "simple"):
+        for k in ((.5, .6, .7) if rule == "matrix" else (.6,)):
+            th = Thresholds(kind=k, rule=rule)
+            o = []
+            for d in R:
+                f = replay(d["inputs"], d["probabilities"], th).final
+                o.append("possibly_same" if f == "same" and d["guard_fired"] == "second_same" else f)
+            c = Counter(o)
+            rows.append((rule, k, *(c[x] for x in RF)))
+    table(("rule", "kind threshold", *RF), rows)
+    print("\nThe simple rule ignores kind except for the single-event rule on two observations.")
 
     h("Boundary pairs (Phase 3 seeds): 20 closest to a relation threshold")
     cand = sorted((abs(pwin(d) - TH.for_relation(d["raw_choice"])), str(d["id"]), d) for d in live if d["raw_choice"] in ("replaces", "same", "conflict") and d["new_atom_id"])
@@ -332,5 +386,6 @@ if __name__ == "__main__":
     ap = argparse.ArgumentParser()
     ap.add_argument("--database-url", required=True)
     ap.add_argument("--log-extract", required=True)
+    ap.add_argument("--cut", help="cut-off, ISO 8601 with offset (default: the first report's)")
     ap.add_argument("--export", help="write the decisions (ids, enums, dates, probabilities; no text) for score_verdicts.py")
     asyncio.run(main(ap.parse_args()))

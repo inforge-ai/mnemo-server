@@ -76,81 +76,19 @@ class TestBayesianMergeDamped:
         assert isinstance(β, float)
 
 
-async def test_bayesian_alpha_increments_on_duplicate_store(client, agent, pool):
-    """Storing the same fact multiple times should increment alpha via Bayesian update."""
+async def test_repeated_store_adds_atoms_and_changes_no_confidence(client, agent, pool):
+    """Phase 2 close: the write-time cosine dedup (and its Bayesian merge) is gone.
+    The same fact stored three times is three atoms, each at its prior."""
     agent_id = agent["id"]
     ag_headers = {"X-Agent-Key": agent["agent_key"]}
     text = "The sky is blue."
-
-    # Store the fact 3 times
     for _ in range(3):
-        resp = await client.post(
-            f"/v1/agents/{agent_id}/remember",
-            json={"text": text},
-            headers=ag_headers,
-        )
+        resp = await client.post(f"/v1/agents/{agent_id}/remember", json={"text": text}, headers=ag_headers)
         assert resp.status_code == 201
-
-    # Query the atoms table directly to check alpha
+        assert resp.json()["duplicates_merged"] == 0
     async with pool.acquire() as conn:
-        row = await conn.fetchrow(
-            """
-            SELECT confidence_alpha, confidence_beta, access_count
-            FROM atoms
-            WHERE agent_id = $1 AND text_content LIKE '%sky is blue%'
-            AND is_active = true
-            ORDER BY confidence_alpha DESC
-            LIMIT 1
-            """,
-            agent_id,
-        )
-
-    assert row is not None, "Atom not found"
-    assert row["confidence_alpha"] > 4.0, f"Alpha not incremented beyond initial 4.0: {row['confidence_alpha']}"
-    assert row["access_count"] >= 1, f"Access count not incremented: {row['access_count']}"
-
-
-async def test_bayesian_update_persists_to_database(client, agent, pool):
-    """Verify the Bayesian update is persisted, not just in-memory."""
-    agent_id = agent["id"]
-    ag_headers = {"X-Agent-Key": agent["agent_key"]}
-    text = "Water boils at 100 degrees Celsius."
-
-    # Store twice
-    await client.post(f"/v1/agents/{agent_id}/remember", json={"text": text}, headers=ag_headers)
-    await client.post(f"/v1/agents/{agent_id}/remember", json={"text": text}, headers=ag_headers)
-
-    # Read directly from DB
-    async with pool.acquire() as conn:
-        row = await conn.fetchrow(
-            """
-            SELECT confidence_alpha
-            FROM atoms
-            WHERE agent_id = $1 AND text_content LIKE '%boils at 100%'
-            AND is_active = true
-            ORDER BY confidence_alpha DESC
-            LIMIT 1
-            """,
-            agent_id,
-        )
-
-    assert row is not None
-    initial_alpha = row["confidence_alpha"]
-
-    # Store a third time
-    await client.post(f"/v1/agents/{agent_id}/remember", json={"text": text}, headers=ag_headers)
-
-    async with pool.acquire() as conn:
-        row2 = await conn.fetchrow(
-            """
-            SELECT confidence_alpha
-            FROM atoms
-            WHERE agent_id = $1 AND text_content LIKE '%boils at 100%'
-            AND is_active = true
-            ORDER BY confidence_alpha DESC
-            LIMIT 1
-            """,
-            agent_id,
-        )
-
-    assert row2["confidence_alpha"] > initial_alpha
+        rows = await conn.fetch(
+            "SELECT confidence_alpha, access_count FROM atoms WHERE agent_id = $1 AND text_content LIKE '%sky is blue%' "
+            "AND is_active = true", agent_id)
+    assert len(rows) == 3
+    assert len({r["confidence_alpha"] for r in rows}) == 1 and all(r["access_count"] == 0 for r in rows)

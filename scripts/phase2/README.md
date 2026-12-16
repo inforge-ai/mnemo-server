@@ -93,43 +93,35 @@ Then Tom runs `psql "$DB" -X -f scripts/phase2/review_phase1_pairs.sql` himself.
 - Tom: `scripts/phase2/review_shadow.sql -v out=<path outside the repo>`.
 - Me: the counts-only shadow report, then **STOP** at G3.
 
-## 8. Deploy 2 (Tom, 2026-11-25): legacy tagging, migration 012, 8.3b
+## 8. Deploy 2 (Tom, 2026-11-25): legacy tagging
 
-Shadow stays on; one restart. Not between 23:45 and 00:10 UTC; no store in flight.
+Deployed without migration 012. Since then new lifecycle edges carry `decided_by = 'legacy_lifecycle'`. Migration 012 (`kind_probs`), backfill 8.3b, the marginal kind rule, the `state_rule_symmetric` matrix and the G3 replay script were dropped at the Phase 2 close (docs/mnemo-v2-phase2-close-spec.md) and deleted from the repo.
+
+## 9. Deploy 3 (Phase 2 close, 2026-12-16): annotate
+
+Relations become edges; nothing is hidden, merged or superseded by a model decision. A blocked same / replaces / conflict is stored as `possibly_*`. The write-time 0.97 dedup is gone (code), the legacy lifecycle detector is off, recall shows `superseded_by` / `possibly_superseded_by` / `same_as` / `conflicts_with`. Not between 23:45 and 00:10 UTC; no store in flight.
 
 ```bash
-UV_FROZEN=1 uv run mnemo migrate --dry-run --database-url "$DB"   # expect: Pending: 012_kind_probs
+pg_dump -Fc "$DB" -f ~/backups/mnemo-prod-2026-12-16-pre-annotate.dump && pg_restore -l ~/backups/mnemo-prod-2026-12-16-pre-annotate.dump | wc -l
+UV_FROZEN=1 uv run mnemo migrate --dry-run --database-url "$DB"   # expect: Pending: 013_annotate
 UV_FROZEN=1 uv run mnemo migrate --database-url "$DB"
 scripts/deploy/image_tags.sh pre
+# .env: MNEMO_RELATION_MODE=annotate, MNEMO_LIFECYCLE_DETECTION_ENABLED=false, MNEMO_RECALL_HIDE_SUPERSEDED=false;
+#       remove MNEMO_DUPLICATE_SIMILARITY_THRESHOLD (the setting no longer exists)
 BUILD_COMMIT=$(git rev-parse --short HEAD) docker compose build mnemo-server
 docker compose up -d mnemo-server
-curl -s http://127.0.0.1:8000/v1/health                           # schema 012_kind_probs
+curl -s http://127.0.0.1:8000/v1/health                           # schema 013_annotate
 scripts/deploy/image_tags.sh post
 ```
 
-From this restart on: new lifecycle edges carry `decided_by = 'legacy_lifecycle'`; new atoms and lazily classified candidates store `kind_probs`, and `relation_decisions.inputs` carries both sides' distributions. Production stays `relation_matrix=as_built`, `relation_kind_rule=argmax`.
+Smoke test with a scratch agent (synthetic text): a replacing store gives a `replaces` edge and no status change; recall shows both atoms, the old one with `superseded_by`; a store with the decision provider unreachable completes (201, relations pending). Archive the scratch atoms through the API.
 
-**Backfill 8.3b** asks the kind question again for active atoms with no `kind_probs`. It writes `kind_probs`, and `kind` / `kind_p` as its argmax.
+Invariants afterwards: no `atom_status_events` row with cause `relation`; `relation_decisions.mode` only `shadow` (before) and `annotate` (after); every `relation_v2` edge has a decision row with that `edge_id`.
 
-```bash
-psql "$DB" -X -f scripts/phase2/backfill_kind_probs_plan.sql                  # dry run: count, cost
-psql "$DB" -X -v expected=N -f scripts/phase2/backfill_kind_probs_plan.sql    # if cost < $0.50 (Tom)
-docker exec -i mnemo-server-mnemo-server-1 sh -c 'cd /app && .venv/bin/python -' < scripts/phase2/backfill_kind_probs_ask.py
-psql "$DB" -X -v expected=N -f scripts/phase2/backfill_kind_probs_apply.sql
-# undo: backfill_kind_probs_undo.sql
-```
-
-## 9. G3 replay
-
-```bash
-docker exec -i mnemo-server-mnemo-server-1 sh -c 'cd /app && .venv/bin/python - --since 2026-11-25T12:03:00Z' \
-    < scripts/phase2/g3_replay.py
-```
-
-The replay covers three variants (as_built, symmetric, symmetric + marginal), each at kind thresholds 0.5 / 0.6 / 0.7. It prints counts only.
+New tables (migration 013): `atom_status_events` (trigger on every status change, cause from `mnemo.status_cause` or the deactivation reason), `store_timings` (one row per store), `decision_calls` (one row per decision request: purpose, model, tokens, cost, latency). `store_failures` older than 30 days are deleted daily by the server.
 
 ## Rollback
 
-- **Code:** `scripts/deploy/image_tags.sh rollback <previous tag>` (before deploy 2: `9f72c42`; before G2: `9b5776b`). Migrations 011 and 012 stay; the old code works with both.
+- **Code:** `scripts/deploy/image_tags.sh rollback <previous tag>` (before deploy 3: `9f72c42`; before G2: `9b5776b`). Migration 013 stays; the old code works with it (its CHECKs only widen). Put the flags back: `MNEMO_RELATION_MODE=shadow`, `MNEMO_LIFECYCLE_DETECTION_ENABLED=true`, `MNEMO_RECALL_HIDE_SUPERSEDED` unset, `MNEMO_DUPLICATE_SIMILARITY_THRESHOLD=0.97`.
 - **Data:** each backfill's undo script.
 - **Relations:** set `MNEMO_RELATION_MODE=off` and recreate the container.

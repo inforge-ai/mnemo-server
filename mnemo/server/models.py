@@ -99,12 +99,16 @@ class ConflictListResponse(BaseModel):
 
 class StoredRelation(BaseModel):
     """A relation decided for a stored atom (v2 Phase 2). In shadow mode it is
-    recorded only (`mode: "shadow"`): no edge, nothing hidden."""
-    relation: Literal["same", "replaces", "refines", "conflict", "review"]
+    recorded only (`mode: "shadow"`): no edge, nothing hidden. In annotate mode
+    (Phase 2 close) it is an edge, and still nothing is hidden or merged.
+    possibly_*: the model chose same / replaces / conflict but the decision rule
+    did not accept it."""
+    relation: Literal["same", "replaces", "refines", "conflict", "possibly_same", "possibly_replaces",
+                      "possibly_conflict", "review"]
     target_atom_id: UUID
     decision_id: UUID
     edge_id: Optional[UUID] = None
-    mode: Literal["shadow", "enforce"]
+    mode: Literal["shadow", "annotate", "enforce"]
 
 
 class StoredAtom(BaseModel):
@@ -222,6 +226,13 @@ class AtomResponse(BaseModel):
     status: Optional[str] = None
     hidden_by: Optional[HiddenBy] = None
     conflict_id: Optional[UUID] = None
+    # Phase 2 close (annotate mode): ids of atoms linked to this one by v2 edges
+    # (decided_by relation_v2 / relation_v2_backfill / agent, not retired).
+    # Informational only: nothing is filtered on them. Absent when empty.
+    superseded_by: Optional[list[UUID]] = None          # `replaces` edges into this atom
+    possibly_superseded_by: Optional[list[UUID]] = None  # `possibly_replaces` edges into this atom
+    same_as: Optional[list[UUID]] = None                 # `same` edges, either direction
+    conflicts_with: Optional[list[UUID]] = None          # `conflict` edges, either direction
 
 # ── Retrieval ──
 

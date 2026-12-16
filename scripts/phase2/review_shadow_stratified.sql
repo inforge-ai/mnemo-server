@@ -7,12 +7,14 @@
 --        -v out=$HOME/mnemo-review/shadow_verdicts.csv \
 --        -f scripts/phase2/review_shadow_stratified.sql | less
 --
--- Picks, inside the report's window:
---   acted     every final replaces / same / conflict, up to 150
---   other     10 of each other final relation present (refines, unrelated, review)
---   blocked   :blocked (default 30) pairs where the model chose replaces / same /
---             conflict but a guard or threshold turned it into something else.
---             Without these the stage 2 threshold tables cannot show what is lost.
+-- Picks, inside the window (default: the close spec's, 2026-11-25 12:03 to 2026-12-16 20:00):
+--   acted     every final replaces / same / conflict (cap :acted, default no cap)
+--   blocked   :blocked (default 150) pairs, by seeded random draw, where the model chose
+--             replaces / same / conflict but a guard or threshold turned it into something
+--             else (including review).
+--   other     :other (default 20) of each other final relation (refines, unrelated)
+-- Pairs whose new atom was merged away by the legacy 0.97 dedup cannot be judged:
+-- they are counted per stratum and left out.
 -- v2's answer and the legacy answer are NOT shown, and the order is shuffled,
 -- so the verdicts are independent of both. Repeatable with -v seed.
 --
@@ -33,7 +35,15 @@
 \endif
 \if :{?blocked}
 \else
-\set blocked 30
+\set blocked 150
+\endif
+\if :{?acted}
+\else
+\set acted 100000
+\endif
+\if :{?other}
+\else
+\set other 20
 \endif
 \if :{?since}
 \else
@@ -41,7 +51,7 @@
 \endif
 \if :{?until}
 \else
-\set until '2026-12-02 14:45:00+00'
+\set until '2026-12-16 20:00:00+00'
 \endif
 \pset pager off
 BEGIN;
@@ -61,25 +71,25 @@ WITH s AS (
   SELECT s.*, row_number() OVER (PARTITION BY stratum, CASE WHEN stratum = 'other' THEN final_relation END
                                  ORDER BY r) AS k FROM s
 )
-SELECT * FROM n WHERE (stratum = 'acted' AND k <= 150) OR (stratum = 'other' AND k <= 10)
+SELECT * FROM n WHERE (stratum = 'acted' AND k <= :acted) OR (stratum = 'other' AND k <= :other)
                    OR (stratum = 'blocked' AND k <= :blocked);
 
-\echo '== strata: available in the window, cap, picked'
-SELECT * FROM (
-  SELECT 'acted' AS stratum, 150 AS cap, count(*) AS available, least(count(*), 150) AS picked FROM relation_decisions
-   WHERE mode='shadow' AND decided_by='relation_v2' AND new_atom_id IS NOT NULL AND created_at >= :'since'::timestamptz
-     AND created_at < :'until'::timestamptz AND final_relation IN ('replaces','same','conflict')
-  UNION ALL
-  SELECT 'blocked', :blocked, count(*), least(count(*), :blocked) FROM relation_decisions
-   WHERE mode='shadow' AND decided_by='relation_v2' AND new_atom_id IS NOT NULL AND created_at >= :'since'::timestamptz
-     AND created_at < :'until'::timestamptz AND raw_choice IN ('replaces','same','conflict')
-     AND final_relation NOT IN ('replaces','same','conflict','pending')
-  UNION ALL
-  SELECT 'other: ' || final_relation, 10, count(*), least(count(*), 10) FROM relation_decisions
-   WHERE mode='shadow' AND decided_by='relation_v2' AND new_atom_id IS NOT NULL AND created_at >= :'since'::timestamptz
-     AND created_at < :'until'::timestamptz AND final_relation NOT IN ('replaces','same','conflict','pending')
-     AND raw_choice NOT IN ('replaces','same','conflict')
-   GROUP BY final_relation) t ORDER BY 1;
+\echo '== strata: available in the window (new atom stored), cap, picked, above the cap, unjudgeable (new atom merged away)'
+WITH w AS (
+  SELECT *, CASE WHEN final_relation IN ('replaces','same','conflict') THEN 'acted'
+                 WHEN raw_choice IN ('replaces','same','conflict') THEN 'blocked'
+                 ELSE 'other: ' || final_relation END AS stratum
+  FROM relation_decisions
+  WHERE mode='shadow' AND decided_by='relation_v2' AND final_relation <> 'pending'
+    AND created_at >= :'since'::timestamptz AND created_at < :'until'::timestamptz
+), c AS (
+  SELECT stratum, CASE WHEN stratum='acted' THEN :acted WHEN stratum='blocked' THEN :blocked ELSE :other END AS cap,
+         count(*) FILTER (WHERE new_atom_id IS NOT NULL) AS available,
+         count(*) FILTER (WHERE new_atom_id IS NULL) AS unjudgeable
+  FROM w GROUP BY 1
+)
+SELECT stratum, cap, available, least(available, cap) AS picked, greatest(available - cap, 0) AS above_cap, unjudgeable
+FROM c ORDER BY 1;
 
 \if :{?counts_only}
 ROLLBACK;

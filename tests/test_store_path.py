@@ -196,21 +196,19 @@ async def test_status_visibility(client, operator_with_key, agent, pool):
     assert (await client.post(f"/v1/stores/{store_id}/retry", headers=_hdr(other_agent))).status_code == 404
 
 
-async def test_merged_atoms_recorded_in_source_merges_and_status(client, agent, pool):
+async def test_repeat_store_is_a_new_atom_and_status_says_so(client, agent, pool):
+    """Phase 2 close: no write-time dedup. A repeat is a new atom; no source_merges row."""
     text = "Clio rebalances the VXUS sleeve monthly."
     fake.script([_atom(text, text, atom_type="semantic")], [_atom(text, text, atom_type="semantic")])
     first = (await _remember(client, agent, text=text)).json()
     second = (await _remember(client, agent, text=text)).json()
-    assert second["duplicates_merged"] == 1 and second["atoms_created"] == 0
-    merged = second["atoms"][0]
-    assert merged["merged_into_existing"] is True
-    assert merged["id"] == first["atoms"][0]["id"]
+    assert second["duplicates_merged"] == 0 and second["atoms_created"] == 1
+    new = second["atoms"][0]
+    assert new["merged_into_existing"] is False and new["id"] != first["atoms"][0]["id"]
     async with pool.acquire() as conn:
-        row = await conn.fetchrow("SELECT atom_id, source_quote FROM source_merges WHERE source_id = $1",
-                                  UUID(second["source_id"]))
-    assert str(row["atom_id"]) == merged["id"] and row["source_quote"] == text
+        assert await conn.fetchval("SELECT count(*) FROM source_merges") == 0
     status = (await client.get(f"/v1/stores/{second['store_id']}/status", headers=_hdr(agent))).json()
-    assert [(a["id"], a["merged_into_existing"]) for a in status["atoms"]] == [(merged["id"], True)]
+    assert [(a["id"], a["merged_into_existing"]) for a in status["atoms"]] == [(new["id"], False)]
 
 
 # ── Checks: only ungrounded_quote lowers the band ───────────────────────────

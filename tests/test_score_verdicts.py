@@ -40,7 +40,7 @@ def test_tables_and_thresholds(tmp_path):
     pairs, info = sv.load(*write(tmp_path, DECS, [("p1", "replaces"), ("p2", "refines"), ("p3", "replaces"),
                                                   ("p4", "same"), ("p5", "skip"), ("p6", "")]))
     assert len(pairs) == 4 and info["skip"] == 1 and info["blank"] == 1
-    assert [d["final"] for d, _ in pairs] == ["replaces", "replaces", "unrelated", "same"]
+    assert [d["final"] for d, _ in pairs] == ["replaces", "replaces", "possibly_replaces", "same"]
     now = sv.outcome(pairs)
     assert (now["wrong_replaces"], now["wrong_same"], now["right"], now["lost"]) == (1, 0, 2, 0)
     assert sv.outcome(pairs, replaces=.85)["wrong_replaces"] == 0
@@ -55,3 +55,29 @@ def test_tables_and_thresholds(tmp_path):
 def test_bad_rows_stop(tmp_path, verdicts):
     with pytest.raises(SystemExit):
         sv.load(*write(tmp_path, DECS, verdicts))
+
+
+def test_rule_numbers_and_branches():
+    def mk(pid, raw, final):
+        return {"pair_id": pid, "raw": raw, "final": final}
+    # 20 raw replaces: 15 right; of those, 10 blocked -> P_raw .75, L .667 -> B
+    pairs = ([(mk(f"a{i}", "replaces", "possibly_replaces"), "replaces") for i in range(10)]
+             + [(mk(f"b{i}", "replaces", "replaces"), "replaces") for i in range(5)]
+             + [(mk(f"c{i}", "replaces", "unrelated"), "unrelated") for i in range(5)])
+    n = sv.rule_numbers(pairs)
+    assert (n["n_raw"], n["raw_right"], n["lost"]) == (20, 15, 10)
+    assert n["P_raw"] == pytest.approx(.75) and n["L"] == pytest.approx(10 / 15) and n["P_final"] == 1.0
+    assert sv.branch(n)[0] == "B"
+    assert sv.branch(sv.rule_numbers(pairs[5:]))[0] == "C"                       # fewer than 20 judged
+    low = pairs + [(mk(f"d{i}", "replaces", "unrelated"), "refines") for i in range(10)]
+    assert sv.branch(sv.rule_numbers(low))[0] == "A"                             # P_raw 15/30
+    keep = ([(mk(f"e{i}", "replaces", "replaces"), "replaces") for i in range(18)]
+            + [(mk(f"f{i}", "replaces", "unrelated"), "replaces") for i in range(2)])
+    assert sv.branch(sv.rule_numbers(keep))[0] == "C"                            # L 0.1
+
+
+def test_rule_report_compares_both_rules(tmp_path):
+    pairs, info = sv.load(*write(tmp_path, DECS, [("p1", "replaces"), ("p2", "refines"), ("p3", "replaces"),
+                                                  ("p4", "same")]))
+    md = sv.rule_report(pairs)
+    assert "| matrix |" in md and "| simple |" in md and "Branch **C**" in md
