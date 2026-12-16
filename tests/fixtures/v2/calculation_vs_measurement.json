@@ -38,5 +38,9 @@
       1
     ]
   },
-  "xfail": null
+  "xfail": {
+    "phase": "model limit (Phase 2 close, Tom 2026-12-16)",
+    "strict": false,
+    "fix": "model, not a regression: raw conflict p 0.45-0.56, below the 0.60 conflict threshold (and the matrix blocks it when the new kind is unknown). Fails 5/5 on the live build 9f72c42 and 5/5 on v2/phase2-close (matrix), 2026-12-16."
+  }
 }

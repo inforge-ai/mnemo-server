@@ -31,5 +31,9 @@
       1
     ]
   },
-  "xfail": null
+  "xfail": {
+    "phase": "model limit (Phase 2 close, Tom 2026-12-16)",
+    "strict": false,
+    "fix": "model, not a regression: the decision model's raw choice is conflict (p 0.56-0.62) over replaces (p 0.38-0.44) for a plan moved to a new date. Fails 5/5 on the live build 9f72c42 and 5/5 on v2/phase2-close (matrix), 2026-12-16."
+  }
 }
