@@ -1,6 +1,6 @@
 # Phase 2 close report (2026-12-16)
 
-Spec: docs/mnemo-v2-phase2-close-spec.md, with Tom's decisions of 2026-12-16 (matrix rule, solo test runs, port to Tailscale). Full tables: docs/phase2-shadow-report-2.md.
+Spec: docs/mnemo-v2-phase2-close-spec.md, with Tom's two notes of 2026-12-16 (matrix rule, solo test runs, gate against 9f72c42, three-address port bind). Full tables: docs/phase2-shadow-report-2.md.
 
 **1. Data.**
 - **Cut-off:** 2026-12-16 20:00 UTC. **Window:** from 2026-11-25 12:03 UTC, 21.3 days. The log extract covers the whole window; no interval was lost.
@@ -26,19 +26,47 @@ Spec: docs/mnemo-v2-phase2-close-spec.md, with Tom's decisions of 2026-12-16 (ma
 - The simple rule would give 7 of 53 and 0 of 12.
 - No threshold was tuned.
 
-**4. What is live: unchanged. Not deployed.**
-- **Production:** `0.2.0+9f72c42`, schema `011_relations`, `MNEMO_RELATION_MODE=shadow`, legacy detector on, 0.97 dedup on, hide-superseded false. Migration 013 is not applied.
-- **Why:** Tom's gate. `rescheduled_plan` still fails 5/5 under the matrix rule. The model's raw choice is `conflict` (p 0.60, `replaces` 0.40) for a plan moved to a new date, so no rule turns it into `replaces`.
-- **Branch `v2/phase2-close`, solo runs, matrix rule:**
+**4. What is live (deployed 2026-12-16 22:05 UTC).**
+- **Build:** `0.2.0+1e06451`, schema `013_annotate`. Rollback image `mnemo-server:9f72c42`; `.env` backup `~/backups/env-2026-12-16-pre-annotate.bak`.
+- **Backup before migrating:** `~/backups/mnemo-prod-2026-12-16-pre-annotate.dump`, 29 tables. No edges were backfilled.
+- **Flags:**
+  - `MNEMO_RELATION_MODE=annotate`
+  - `MNEMO_RELATION_DECISION_RULE=matrix`
+  - `MNEMO_LIFECYCLE_DETECTION_ENABLED=false`
+  - `MNEMO_RECALL_HIDE_SUPERSEDED=false`
+  - the dedup threshold line commented out (the dedup code is gone)
+- **Gate, solo runs, matrix rule (Tom's second note):**
   - Unit suite: 926 passed.
-  - Live fixtures: 115 passed, 11 xfailed, 21 failed:
-    - `rescheduled_plan` 5/5;
-    - `calculation_vs_measurement` 5/5 (raw `conflict` at p 0.49, below 0.60);
-    - `attribution_no_label` 5/5 (decomposer output; the close did not touch decomposition);
-    - `duplicate_independent` 4/5 XPASS (now strict=false);
-    - `planned_then_done` 2/5 (simple-rule behaviour, now xfail under the matrix).
-  - `older_over_newer` passes 5/5 under the matrix.
-- **Not done:** the port change (item 4 of Tom's note), which needs a container recreate, so it waited with the deploy.
+  - The fixture failures, by fixture, against the live build 9f72c42 (5 runs each, solo):
+
+    | fixture | branch | 9f72c42 | now |
+    |---|---|---|---|
+    | rescheduled_plan | fails 5/5 (raw `conflict` 0.60 / `replaces` 0.40) | fails 5/5 (`conflict` 0.56–0.62) | xfail: model limit |
+    | calculation_vs_measurement | fails 5/5 (`conflict` p 0.49 < 0.60) | fails 5/5 (`conflict` 0.45–0.56) | xfail: model limit |
+    | attribution_no_label | fails 5/5 | fails 5/5 | xfail: decomposer limit, not investigated |
+    | duplicate_independent | XPASS 4/5 | XPASS 4/5 | xfail, non-strict |
+    | planned_then_done | fails 2/5 | fails 3/5 | xfail under the matrix (simple-rule behaviour) |
+
+    Every consistent failure also fails on 9f72c42, so none is a regression. Expectations are unchanged.
+  - Rerun of those five fixtures on the branch: 20 xfailed, 5 xpassed, 0 failed.
+- **Smoke test (scratch agent, synthetic text):**
+  - A replacing store gave raw `replaces`, which the matrix blocked to a `possibly_replaces` edge. No status event, both atoms still active.
+  - Recall returned both atoms, the old one carrying `possibly_superseded_by`.
+  - `decision_calls` and `store_timings` rows were written.
+  - A store through a throwaway container of the same build, with OpenRouter unreachable, completed in 4.7 s (201, relations pending).
+  - Those 2 pending rows were picked up by the production worker at 22:23. Their old atoms had already been archived by the smoke cleanup, so the worker closed both as `review` with guard `stale` and no edge, as designed.
+  - Finding, not changed here: the initial row records the client's own attempts (5 during that outage) against `relation_pending_max_attempts` = 6. That leaves the worker one retry, so a provider outage longer than about 16 minutes would leave such rows `pending` for good. This predates the close; it is a Phase 3 item.
+  - The 3 scratch atoms were archived through the API and the agent departed (admin). Nothing was deleted.
+- **Invariants after the smoke test:**
+  - 0 of the 13,900 atoms existing before the deploy changed confidence, status or `is_active`.
+  - Status events: 3, all `deleted_by_agent` (the scratch archives); 0 with cause `relation`.
+  - 0 v2 edges without a decision row, 0 with `evidence_added`, 0 new legacy edges.
+- **Port:** bound to `127.0.0.1`, `127.0.1.1` and `100.85.158.33`, and verified:
+  - **Refused:** the host's public address (178.104.99.110).
+  - **200:** all three bound addresses.
+  - **Hermes:** lloyd's own config (`http://inforge-ops:8000`) gets 200 on `/agents/me`.
+  - **Claude Code:** the MCP `stats` call returns 200.
+  - **Clio:** see section 8.
 
 **5. Who is writing (stores / atoms per week).**
 
@@ -54,7 +82,7 @@ The other 9 agents have not stored since October or earlier.
 **6. Cost and latency.**
 - Pair calls cost $0.125 in the window, $1.55 per 1,000 stores.
 - The relation step adds 1,678 ms at p50 and 3,199 ms at p95 to a 7.0 s store (p50).
-- Per-atom calls are not measured: `decision_calls` is in migration 013, which is not deployed.
+- Per-atom calls are now recorded in `decision_calls` (one row per request: atom, candidate, pair, pending_*), from the deploy on. There is no production volume yet; the smoke store made 1 atom call, 1 candidate call and 1 pair call.
 
 **7. Removed on the branch.**
 - The 0.97 write-time dedup and its Bayesian merge on store.
@@ -66,7 +94,7 @@ Kept: `consolidation.py` and the as-built matrix. Added:
 - the simple rule, annotate mode and the `possibly_*` labels;
 - recall annotations;
 - migration 013 (`atom_status_events`, `store_timings`, `decision_calls`);
-- the `store_failures` 30-day expiry (in code, so not running until deployed);
+- the `store_failures` 30-day expiry (daily, live since the deploy);
 - `.gitattributes`.
 
 `docs/mnemo-v2-phas1-spec.md` has no correctly named twin, so it stays.
@@ -81,15 +109,14 @@ Kept: `consolidation.py` and the as-built matrix. Added:
 - **Clients:**
   - Clio connects from solinet-core over Tailscale (100.79.59.23).
   - The desktop MCP connects from solitonmathspc over Tailscale (100.83.65.38).
-  - The Hermes agents and Claude Code are on the host, via `inforge-ops`, which resolves to 127.0.1.1.
-  - One public probe was seen in 30 days.
-  - So localhost-only would break Clio. The bind that works is `127.0.0.1`, `127.0.1.1` and `100.85.158.33`.
+  - The Hermes agents and Claude Code are on the host. The Hermes agents use `inforge-ops`, which resolves to 127.0.1.1.
+  - The single "public" request seen in 30 days came from the host's own public address, not from outside.
+- **Clio after the bind:** her first store after the deploy came at 05:35:41 UTC on 12-17, her usual morning time. It was a POST from 100.79.59.23 (Tailscale), answered 201 and completed. There was no 23:59 store on 12-16, which is normal: she made one on only 2 of the previous 5 nights. No connection failure was seen, so the three-address bind stays.
 
 Open items for Tom:
-1. An off-host, encrypted backup destination and key.
-2. The deploy gate. Either accept `rescheduled_plan` (and `calculation_vs_measurement`) as model limits, xfail them and deploy annotate as specified, or hold.
-3. The port bind above, to be applied with the deploy (one compose change and a recreate).
-4. `attribution_no_label` fails 5/5 in the decomposer; this is outside the close's scope.
+1. **Off-host encrypted backups:** Tom will supply an age public key and a destination. The nightly job then encrypts with `age -r` and copies off-host.
+
+No other item waits for Tom. The three xfailed fixtures are recorded as model or decomposer limits, with their probabilities in the fixture files.
 
 **9. Phase 3 seed pairs** (judged disagreements, closest to the threshold of their raw choice):
 
