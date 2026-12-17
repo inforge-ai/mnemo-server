@@ -40,19 +40,19 @@ v2 Phase 2 additions (relations decided on write):
     decomposition, no date, no checks), like an atom stored before Phase 2
   - "simulate": "decision_outage" the decision model is down: every step is
     stored (201), relations are pending, nothing is hidden
-  - every case runs with the kind matrix MNEMO_FIXTURE_RELATION_MATRIX
-    (default "as_built"; "state_rule_symmetric" is the G3 candidate);
-    "xfail_at_matrix": {variant: xfail} overrides "xfail" for that variant
-  - MNEMO_FIXTURE_KIND_RULE ("argmax" default | "marginal"); the variant key is
-    the matrix name, plus "+marginal" under the marginal kind rule
+
+Phase 2 close:
+  - every case runs under the decision rule MNEMO_FIXTURE_DECISION_RULE
+    ("matrix", the default and the deployed rule | "simple", selectable);
+    "xfail_at_rule": {rule: xfail} overrides "xfail"
+  - the write-time cosine dedup is gone, so there is no dedup threshold
 
 Cases the current system fails carry "xfail": {"phase": ..., "fix": ...} and
 run as xfail(strict=True), so a fix that makes one pass must also flip it.
 "strict": false marks a case that fails only some of the time (LLM
-nondeterminism). Cases run at the Phase 0 production dedup threshold unless
-they list `dedup_thresholds`; `xfail_at_threshold` sets per-threshold xfails.
+nondeterminism).
 
-Hits the live decomposer (and lifecycle LLM): run with `pytest -m eval`.
+Hits the live decomposer and decision model: run with `pytest -m eval`.
 Fixture text is synthetic. Never copy stored atoms or raw feedback here.
 """
 
@@ -79,13 +79,10 @@ pytestmark = [
 ]
 
 
-PHASE0_DEDUP_THRESHOLD = 0.97  # MNEMO_DUPLICATE_SIMILARITY_THRESHOLD in production
 DEFAULT_REPEAT = int(os.environ.get("MNEMO_FIXTURE_REPEAT", "5"))
 STEP_FIELDS = ("remembered_on", "speaker", "addressee", "channel", "origin_class")
 RELATION_MODE = os.environ.get("MNEMO_FIXTURE_RELATION_MODE", "enforce")
-RELATION_MATRIX = os.environ.get("MNEMO_FIXTURE_RELATION_MATRIX", "as_built")
-KIND_RULE = os.environ.get("MNEMO_FIXTURE_KIND_RULE", "argmax")
-VARIANT = RELATION_MATRIX if KIND_RULE == "argmax" else f"{RELATION_MATRIX}+{KIND_RULE}"
+DECISION_RULE = os.environ.get("MNEMO_FIXTURE_DECISION_RULE", "matrix")
 
 
 def _xfail_mark(x: dict):
@@ -96,23 +93,17 @@ def _xfail_mark(x: dict):
 
 
 def _load_cases():
-    """One param per (case, dedup threshold). `dedup_thresholds` defaults to
-    the Phase 0 production setting; `xfail_at_threshold` overrides `xfail`
-    for a given threshold (keys are str(float), e.g. "0.9")."""
+    """One param per (case, repeat). `xfail_at_rule` overrides `xfail` for the
+    decision rule under test."""
     params = []
     for path in sorted(FIXTURE_DIR.glob("*.json")):
         case = json.loads(path.read_text())
-        thresholds = case.get("dedup_thresholds", [PHASE0_DEDUP_THRESHOLD])
         repeat = case.get("repeat", DEFAULT_REPEAT)
-        for t in thresholds:
-            x = case.get("xfail_at_threshold", {}).get(str(float(t)), case.get("xfail"))
-            if VARIANT in case.get("xfail_at_matrix", {}):
-                x = case["xfail_at_matrix"][VARIANT]
-            marks = [_xfail_mark(x)] if x else []
-            pid = case["id"] if len(thresholds) == 1 else f"{case['id']}@{t}"
-            for k in range(1, repeat + 1):
-                rid = pid if repeat == 1 else f"{pid}#{k}"
-                params.append(pytest.param(case, t, id=rid, marks=marks))
+        x = case.get("xfail_at_rule", {}).get(DECISION_RULE, case.get("xfail"))
+        marks = [_xfail_mark(x)] if x else []
+        for k in range(1, repeat + 1):
+            rid = case["id"] if repeat == 1 else f"{case['id']}#{k}"
+            params.append(pytest.param(case, id=rid, marks=marks))
     return params
 
 
@@ -137,14 +128,13 @@ async def _wait_for_store(client, store_id: str, headers: dict, timeout: float =
         await asyncio.sleep(0.25)
 
 
-@pytest.mark.parametrize("case, dedup_threshold", _load_cases())
-async def test_v2_fixture(case, dedup_threshold, client, agent_with_key, pool, monkeypatch):
+@pytest.mark.parametrize("case", _load_cases())
+async def test_v2_fixture(case, client, agent_with_key, pool, monkeypatch):
     agent_data, agent_key, headers = agent_with_key
     aid = str(agent_data["id"])
 
     sync = case.get("sync_store", True)
     monkeypatch.setattr(settings, "sync_store_for_tests", sync)
-    monkeypatch.setattr(settings, "duplicate_similarity_threshold", dedup_threshold)
 
     if case.get("simulate") == "provider_failure":
         await _provider_failure(case, client, pool, aid, headers, monkeypatch)
@@ -152,8 +142,7 @@ async def test_v2_fixture(case, dedup_threshold, client, agent_with_key, pool, m
 
     monkeypatch.setattr(settings, "relation_mode", case.get("relation_mode", RELATION_MODE))
     monkeypatch.setattr(settings, "relation_budget_seconds", 30.0)
-    monkeypatch.setattr(settings, "relation_matrix", RELATION_MATRIX)
-    monkeypatch.setattr(settings, "relation_kind_rule", KIND_RULE)
+    monkeypatch.setattr(settings, "relation_decision_rule", DECISION_RULE)
     if case.get("simulate") == "decision_outage":
         from mnemo.server.decisions.fake import FakeDecisions
         from mnemo.server.services import relation_service
@@ -232,7 +221,7 @@ async def _check_relations(case, pool, aid, agent_key, client, steps, failures):
         p = json.loads(r["probabilities"] or "{}")
         rel = {k: round(v, 2) for k, v in (p.get("relation") or {}).items()}
         return (f"{i.get('new', {}).get('kind')}({i.get('new_kind_p')})->{i.get('old', {}).get('kind')}"
-                f"[top {i.get('old_kind_top')} probs {i.get('old_kind_probs')}]"
+                f"[top {i.get('old_kind_top')}]"
                 f"({i.get('old_kind_p')}) raw={r['raw_choice']} rel={rel} chg={round(p.get('change', 0), 2)} "
                 f"attr={round(p.get('same_attribute', 0), 2)} corr={round(p.get('correction', 0), 2)} "
                 f"prec={i.get('new', {}).get('precision')}/{i.get('old', {}).get('precision')}")

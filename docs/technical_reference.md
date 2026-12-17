@@ -982,7 +982,9 @@ All settings via `MNEMO_` environment prefix. Source: environment variables or `
 | `HF_TOKEN` | | Required if embedding model is gated (EmbeddingGemma) |
 | `MNEMO_EMBEDDING_MODEL` | `google/embeddinggemma-300m` | Embedding model name |
 | `MNEMO_EMBEDDING_DIM` | `768` | Embedding dimensions |
-| `MNEMO_DUPLICATE_SIMILARITY_THRESHOLD` | `0.90` | Cosine threshold for duplicate detection |
+| `MNEMO_RELATION_MODE` | `off` | v2 relations on write: `off`, `shadow` (record only), `annotate` (edges, nothing hidden), `enforce` |
+| `MNEMO_RELATION_DECISION_RULE` | `matrix` | `matrix` (as built; deployed) or `simple` (raw choice at threshold, date order, single-event same; selectable) |
+| `MNEMO_STORE_FAILURES_RETENTION_DAYS` | `30` | `store_failures` rows older than this are deleted daily |
 | `MNEMO_CROSS_CALL_EDGE_THRESHOLD` | `0.55` | Cosine threshold for cross-call edges |
 | `MNEMO_CONSOLIDATION_INTERVAL_MINUTES` | `60` | Background consolidation frequency |
 | `MNEMO_MIN_EFFECTIVE_CONFIDENCE` | `0.05` | Floor for decay reaping |

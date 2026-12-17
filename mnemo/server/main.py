@@ -55,12 +55,14 @@ async def lifespan(app: FastAPI):
     task = asyncio.create_task(consolidation_loop(pool))
     from .services.relation_service import pending_loop
     relation_task = asyncio.create_task(pending_loop(pool))
+    from .services.store_service import store_failures_expiry_loop
+    expiry_task = asyncio.create_task(store_failures_expiry_loop(pool))
 
     app.state.start_time = time.time()
 
     yield
 
-    for t in (task, relation_task):
+    for t in (task, relation_task, expiry_task):
         t.cancel()
         try:
             await t

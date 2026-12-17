@@ -1,8 +1,9 @@
-"""v2 Phase 2: relations on the store path (shadow / enforce / outage / pending).
+"""v2 Phase 2: relations on the store path (shadow / annotate / enforce / outage / pending).
 
 A scripted FakeDecisions reads tags in the synthetic atom text:
   [k:<kind>]       the kind question answers <kind> with p 0.95 (no tag: p 0.5 → unknown)
   [r:<relation>]   on the NEW atom: the relation question answers it with p 0.95
+  [p:<0.xx>]       on the NEW atom: ... with that probability instead
   [c] [a] [x]      on the NEW atom: change / same_attribute / correction answer yes (0.9)
   [g0]             the grounding question answers 0.01 (below the model cut-off)
 """
@@ -47,7 +48,9 @@ def script(state, questions):
         new = _section(state, "NEW ATOM")
         m = re.search(r"\[r:(\w+)\]", new)
         rel = m.group(1) if m else "unrelated"
-        probs = {k: (0.95 if k == rel else 0.05 / 4) for k in RELS}
+        pm = re.search(r"\[p:([0-9.]+)\]", new)
+        p = float(pm.group(1)) if pm else 0.95
+        probs = {k: (p if k == rel else (1 - p) / 4) for k in RELS}
         out["relation"] = {"type": "choice", "choice": rel, "probabilities": probs}
         out["change"] = {"type": "noul", "noul": 0.9 if "[c]" in new else 0.1}
         out["same_attribute"] = {"type": "noul", "noul": 0.9 if "[a]" in new else 0.1}
@@ -60,6 +63,13 @@ def decisions(monkeypatch):
     model = FakeDecisions(script)
     monkeypatch.setattr(relation_service, "get_decision_model", lambda: model)
     return model
+
+
+@pytest.fixture
+def rule(monkeypatch):
+    def set_rule(r):
+        monkeypatch.setattr(settings, "relation_decision_rule", r)
+    return set_rule
 
 
 @pytest.fixture
@@ -153,13 +163,16 @@ async def test_shadow_lazy_kind_stays_in_inputs(client, agent, pool, mode, decis
     assert (await _rows(pool, "SELECT kind FROM atoms WHERE id = $1", UUID(old["id"])))[0]["kind"] == "unknown"
 
 
-async def test_shadow_keeps_legacy_dedup(client, agent, pool, mode, decisions):
+async def test_no_write_time_dedup(client, agent, pool, mode, decisions):
+    """Phase 2 close: the 0.97 cosine dedup is gone; an identical store is a new atom."""
     mode("shadow")
     await _remember(client, agent, [_atom(OLD, D1, "day")])
     body = await _remember(client, agent, [_atom(OLD, D1, "day")])
-    assert body["duplicates_merged"] == 1
-    rows = await _rows(pool, "SELECT new_atom_id, inputs FROM relation_decisions")
-    assert rows and all(r["new_atom_id"] is None and "dedup_target" in json.loads(r["inputs"]) for r in rows)
+    assert body["duplicates_merged"] == 0 and body["atoms_created"] == 1
+    assert body["atoms"][0]["merged_into_existing"] is False
+    rows = await _rows(pool, "SELECT new_atom_id FROM relation_decisions")
+    assert rows and all(r["new_atom_id"] is not None for r in rows)
+    assert not await _rows(pool, "SELECT 1 FROM source_merges")
 
 
 # ── enforce ─────────────────────────────────────────────────────────────────
@@ -178,11 +191,13 @@ async def test_enforce_replaces(client, agent, pool, mode, decisions):
         ("replaces", "relation_v2", new["id"], old["id"])
 
 
-async def test_enforce_older_over_newer_is_review(client, agent, pool, mode, decisions):
+@pytest.mark.parametrize("r, final", [("matrix", "review"), ("simple", "possibly_replaces")])
+async def test_enforce_older_over_newer_is_not_replaces(client, agent, pool, mode, decisions, rule, r, final):
     mode("enforce")
+    rule(r)
     old = (await _remember(client, agent, [_atom(OLD, D2, "day")]))["atoms"][0]
     new = (await _remember(client, agent, [_atom(NEW, D1, "day")]))["atoms"][0]
-    assert [x["relation"] for x in new["relations"]] == ["review"]
+    assert [x["relation"] for x in new["relations"]] == [final]
     d = (await _rows(pool, "SELECT guard_fired FROM relation_decisions WHERE new_atom_id = $1", UUID(new["id"])))[0]
     assert d["guard_fired"] == "date_order"
     assert (await _rows(pool, "SELECT status FROM atoms WHERE id = $1", UUID(old["id"])))[0]["status"] == "active"
@@ -237,8 +252,10 @@ async def test_model_ungrounded_scales_alpha_and_flags(client, agent, pool, mode
 
 # ── outage, budget, pending ─────────────────────────────────────────────────
 
-async def test_outage_stores_everything_pending(client, agent, pool, mode, monkeypatch):
+@pytest.mark.parametrize("r, final", [("matrix", "possibly_replaces"), ("simple", "replaces")])
+async def test_outage_stores_everything_pending(client, agent, pool, mode, monkeypatch, rule, r, final):
     mode("enforce")
+    rule(r)
     await _remember(client, agent, [_atom(OLD, D1, "day")])
 
     def down(state, questions):
@@ -257,8 +274,9 @@ async def test_outage_stores_everything_pending(client, agent, pool, mode, monke
     counts = await relation_service.process_pending(pool, FakeDecisions(script))
     assert counts == {"picked": 1, "decided": 1, "still_pending": 0}
     d = (await _rows(pool, "SELECT final_relation, attempts, guard_fired FROM relation_decisions"))[0]
-    # the new atom's kind stayed `unknown` (classification failed), so the matrix allows only refines
-    assert d["final_relation"] in ("unrelated", "refines") and d["attempts"] == 2
+    # the new atom's kind stayed `unknown` (classification failed): the matrix blocks the
+    # confident replaces (possibly_replaces); the simple rule does not gate on kind
+    assert d["final_relation"] == final and d["attempts"] == 2
 
 
 async def test_budget_exhausted_goes_pending(client, agent, pool, mode, monkeypatch):
@@ -326,64 +344,205 @@ async def test_same_from_the_same_source_adds_no_evidence(client, agent, pool):
         assert meta["evidence_added"] is False
 
 
-# ── kind distributions (migration 012; Tom, 2026-11-25) ─────────────────────
+# ── annotate (Phase 2 close) ────────────────────────────────────────────────
 
-async def test_new_atom_stores_kind_probs_and_inputs_carry_both(client, agent, pool, mode, decisions):
-    mode("shadow")
+async def _status_and_conf(pool, atom_id):
+    r = (await _rows(pool, "SELECT status, is_active, confidence_alpha, confidence_beta FROM atoms WHERE id = $1",
+                     UUID(atom_id)))[0]
+    return dict(r)
+
+
+async def test_annotate_replaces_is_an_edge_and_nothing_else(client, agent, pool, mode, decisions):
+    mode("annotate")
+    old = (await _remember(client, agent, [_atom(OLD, D1, "day")]))["atoms"][0]
+    before = await _status_and_conf(pool, old["id"])
+    new = (await _remember(client, agent, [_atom(NEW, D2, "day")]))["atoms"][0]
+    r = new["relations"][0]
+    assert (r["relation"], r["mode"]) == ("replaces", "annotate") and r["edge_id"]
+    e = (await _rows(pool, "SELECT edge_type, decided_by, source_id, target_id FROM edges WHERE id = $1",
+                     UUID(r["edge_id"])))[0]
+    assert (e["edge_type"], e["decided_by"], str(e["source_id"]), str(e["target_id"])) == \
+        ("replaces", "relation_v2", new["id"], old["id"])
+    d = (await _rows(pool, "SELECT mode, final_relation, edge_id FROM relation_decisions WHERE new_atom_id = $1",
+                     UUID(new["id"])))[0]
+    assert (d["mode"], d["final_relation"], str(d["edge_id"])) == ("annotate", "replaces", r["edge_id"])
+    assert await _status_and_conf(pool, old["id"]) == before                      # status and confidence unchanged
+    assert (await _status_and_conf(pool, new["id"]))["status"] == "active"
+    assert not await _rows(pool, "SELECT 1 FROM atom_status_events")
+    assert not await _rows(pool, "SELECT 1 FROM atoms WHERE valid_until IS NOT NULL")
+
+
+async def test_annotate_same_merges_nothing(client, agent, pool, mode, decisions):
+    mode("annotate")
+    old = (await _remember(client, agent, [_atom(OLD, D1, "day")]))["atoms"][0]
+    before = await _status_and_conf(pool, old["id"])
+    new = (await _remember(client, agent, [_atom("Mira baseline heart rate is 52 [k:state] [r:same]", D1, "day")]))["atoms"][0]
+    assert new["relations"][0]["relation"] == "same" and new["status"] == "active"
+    assert (await _status_and_conf(pool, new["id"]))["status"] == "active"
+    assert await _status_and_conf(pool, old["id"]) == before
+    assert len(await _rows(pool, "SELECT 1 FROM edges WHERE edge_type = 'same' AND decided_by = 'relation_v2'")) == 1
+
+
+async def test_annotate_conflict_opens_a_conflict_row_with_its_decision(client, agent, pool, mode, decisions):
+    mode("annotate")
+    old = (await _remember(client, agent, [_atom("Mira's pump uses 40 W [k:state]", D1, "day")]))["atoms"][0]
+    new = (await _remember(client, agent, [_atom("Mira's pump uses 55 W [k:state] [r:conflict]", D1, "day")]))["atoms"][0]
+    assert new["relations"][0]["relation"] == "conflict"
+    c = await _rows(pool, "SELECT atom_a, atom_b, decision_id FROM conflicts")
+    d = (await _rows(pool, "SELECT id FROM relation_decisions WHERE new_atom_id = $1", UUID(new["id"])))[0]
+    assert len(c) == 1 and {str(c[0]["atom_a"]), str(c[0]["atom_b"])} == {old["id"], new["id"]}
+    assert c[0]["decision_id"] == d["id"]
+
+
+@pytest.mark.parametrize("r, text, when, final, guard", [
+    ("simple", "Mira resting heart rate baseline is 54 [k:state] [r:replaces] [p:0.7]", D2, "possibly_replaces", "threshold"),
+    ("matrix", "Mira resting heart rate baseline is 54 [k:state] [r:replaces] [a] [c] [p:0.7]", D2, "possibly_replaces", "threshold"),
+    ("matrix", "Mira resting heart rate baseline is 54 [k:state] [r:replaces] [p:0.95]", D2, "possibly_replaces", "dagger"),
+    ("simple", NEW, datetime(2026, 11, 10), "possibly_replaces", "date_order"),
+    ("matrix", NEW, datetime(2026, 11, 10), "review", "date_order"),
+    ("simple", "Mira pump uses 55 W [k:state] [r:conflict] [p:0.5]", D2, "possibly_conflict", "threshold"),
+    ("matrix", "Mira pump uses 55 W [k:state] [r:conflict] [p:0.5]", D2, "possibly_conflict", "threshold"),
+    ("simple", "Mira's run was 5 km [k:observation] [r:same]", D2, "possibly_same", "same_observation"),
+    ("matrix", "Mira's run was 5 km [k:observation] [r:same]", D2, "possibly_same", "same_observation"),
+])
+async def test_annotate_blocked_choices_are_possibly_edges(client, agent, pool, mode, decisions, rule, r, text, when, final,
+                                                           guard):
+    mode("annotate")
+    rule(r)
+    old_text = "Mira's run was 5 km [k:observation]" if "run" in text else OLD
+    old = (await _remember(client, agent, [_atom(old_text, D1, "day")]))["atoms"][0]
+    new = (await _remember(client, agent, [_atom(text, when, "day")]))["atoms"][0]
+    d = (await _rows(pool, "SELECT final_relation, guard_fired, edge_id FROM relation_decisions WHERE new_atom_id = $1",
+                     UUID(new["id"])))[0]
+    assert (d["final_relation"], d["guard_fired"]) == (final, guard)
+    e = (await _rows(pool, "SELECT edge_type FROM edges WHERE id = $1", d["edge_id"]))[0]
+    assert e["edge_type"] == final                                    # review is an edge too (LINK_RELATIONS)
+    assert not await _rows(pool, "SELECT 1 FROM conflicts")
+    assert (await _status_and_conf(pool, old["id"]))["status"] == "active"
+
+
+async def test_annotate_unrelated_has_no_edge(client, agent, pool, mode, decisions):
+    mode("annotate")
+    await _remember(client, agent, [_atom(OLD, D1, "day")])
+    new = (await _remember(client, agent, [_atom("Mira likes tea [k:rule]", D2, "day")]))["atoms"][0]
+    d = (await _rows(pool, "SELECT final_relation, edge_id FROM relation_decisions WHERE new_atom_id = $1",
+                     UUID(new["id"])))[0]
+    assert (d["final_relation"], d["edge_id"]) == ("unrelated", None)
+    assert not await _rows(pool, "SELECT 1 FROM edges WHERE decided_by = 'relation_v2'")
+
+
+async def test_annotate_second_same_is_possibly_same(client, agent, pool, mode, decisions):
+    mode("annotate")
+    await _remember(client, agent, [_atom("Mira baseline heart rate is 52 [k:state]", D1, "day")])
+    await _remember(client, agent, [_atom("Mira baseline heart rate is fifty-two [k:state]", D1, "day")])
+    new = (await _remember(client, agent, [_atom("Mira baseline heart rate is 52 bpm [k:state] [r:same]", D1, "day")]))["atoms"][0]
+    finals = sorted(r["relation"] for r in new["relations"])
+    assert finals.count("same") == 1 and "possibly_same" in finals
+
+
+@pytest.mark.parametrize("r, final", [("matrix", "possibly_replaces"), ("simple", "replaces")])
+async def test_annotate_pending_worker_writes_the_edge(client, agent, pool, mode, monkeypatch, rule, r, final):
+    mode("annotate")
+    rule(r)
+    old = (await _remember(client, agent, [_atom(OLD, D1, "day")]))["atoms"][0]
+
+    def down(state, questions):
+        raise RuntimeError("provider down")
+    monkeypatch.setattr(relation_service, "get_decision_model", lambda: FakeDecisions(down))
+    new = (await _remember(client, agent, [_atom(NEW, D2, "day")]))["atoms"][0]
+    async with pool.acquire() as conn:
+        await conn.execute("UPDATE relation_decisions SET created_at = now() - interval '1 hour'")
+    assert (await relation_service.process_pending(pool, FakeDecisions(script)))["decided"] == 1
+    d = (await _rows(pool, "SELECT final_relation, edge_id FROM relation_decisions"))[0]
+    assert d["final_relation"] == final and d["edge_id"]      # new kind unknown after the outage
+    e = (await _rows(pool, "SELECT source_id, target_id, decided_by FROM edges WHERE id = $1", d["edge_id"]))[0]
+    assert (str(e["source_id"]), str(e["target_id"]), e["decided_by"]) == (new["id"], old["id"], "relation_v2")
+    assert (await _status_and_conf(pool, old["id"]))["status"] == "active"
+    calls = await _rows(pool, "SELECT purpose FROM decision_calls WHERE purpose LIKE 'pending%'")
+    assert sorted(c["purpose"] for c in calls) == ["pending_candidate", "pending_pair"]   # old kind was unknown
+
+
+async def test_decision_calls_and_store_timings_recorded(client, agent, pool, mode, decisions):
+    mode("annotate")
+    await _remember(client, agent, [_atom(OLD, D1, "day")])
+    body = await _remember(client, agent, [_atom(NEW, D2, "day")])
+    calls = await _rows(pool, "SELECT purpose, model, ok, attempts, store_id FROM decision_calls WHERE store_id = $1",
+                        UUID(body["store_id"]))
+    purposes = sorted(c["purpose"] for c in calls)
+    assert purposes == ["atom", "pair"] and all(c["ok"] and c["attempts"] == 1 and c["model"] for c in calls)
+    t = (await _rows(pool, "SELECT atoms_created, relation_mode, timings_ms FROM store_timings WHERE store_id = $1",
+                     UUID(body["store_id"])))[0]
+    assert (t["atoms_created"], t["relation_mode"]) == (1, "annotate")
+    assert {"persist", "relations_pairs"} <= set(json.loads(t["timings_ms"]))
+
+
+async def test_store_timings_written_when_relations_off(client, agent, pool, mode):
+    mode("off")
+    body = await _remember(client, agent, [_atom(OLD, D1, "day")])
+    t = (await _rows(pool, "SELECT relation_mode FROM store_timings WHERE store_id = $1", UUID(body["store_id"])))[0]
+    assert t["relation_mode"] == "off"
+    assert not await _rows(pool, "SELECT 1 FROM decision_calls")
+
+
+async def test_lazy_candidate_kind_is_a_candidate_call(client, agent, pool, mode, decisions):
+    mode("off")
+    await _remember(client, agent, [_atom(OLD, D1, "day")])                     # stored kind unknown
+    mode("annotate")
+    body = await _remember(client, agent, [_atom(NEW, D2, "day")])
+    purposes = sorted(c["purpose"] for c in await _rows(pool, "SELECT purpose FROM decision_calls WHERE store_id = $1",
+                                                        UUID(body["store_id"])))
+    assert purposes == ["atom", "candidate", "pair"]
+
+
+# ── recall / recent annotations ─────────────────────────────────────────────
+
+async def _recall(client, agent, query):
+    resp = await client.post(f"/v1/agents/{agent['id']}/recall", json={"query": query, "min_similarity": 0.0,
+                                                                        "max_results": 20}, headers=_hdr(agent))
+    assert resp.status_code == 200, resp.text
+    return {a["id"]: a for a in resp.json()["atoms"]}
+
+
+async def _recent(client, agent):
+    resp = await client.post(f"/v1/agents/{agent['id']}/recent", json={"limit": 50}, headers=_hdr(agent))
+    assert resp.status_code == 200, resp.text
+    return {a["id"]: a for a in resp.json()["atoms"]}
+
+
+async def test_recall_and_recent_annotate_without_filtering(client, agent, pool, mode, decisions, monkeypatch):
+    monkeypatch.setattr(settings, "recall_hide_superseded", False)
+    mode("annotate")
     old = (await _remember(client, agent, [_atom(OLD, D1, "day")]))["atoms"][0]
     new = (await _remember(client, agent, [_atom(NEW, D2, "day")]))["atoms"][0]
-    for aid in (old["id"], new["id"]):
-        row = (await _rows(pool, "SELECT kind, kind_p, kind_probs FROM atoms WHERE id = $1", UUID(aid)))[0]
-        probs = json.loads(row["kind_probs"])
-        assert set(probs) == {"state", "plan", "observation", "rule"}
-        assert max(probs, key=probs.get) == row["kind"] == "state"
-        assert probs["state"] == pytest.approx(row["kind_p"])
-    inputs = json.loads((await _rows(pool, "SELECT inputs FROM relation_decisions WHERE new_atom_id = $1",
-                                     UUID(new["id"])))[0]["inputs"])
-    assert inputs["new_kind_probs"]["state"] == pytest.approx(0.95)
-    assert inputs["old_kind_probs"]["state"] == pytest.approx(0.95)
-    assert inputs["new"]["kind_probs"] == inputs["new_kind_probs"]
-    assert inputs["old"]["kind_probs"] == inputs["old_kind_probs"]
+    maybe = (await _remember(client, agent, [_atom("Mira resting heart rate baseline is 55 [k:state] [r:replaces] [p:0.6]",
+                                                   D2, "day")]))["atoms"][0]
+    for got in (await _recall(client, agent, "Mira resting heart rate baseline"), await _recent(client, agent)):
+        assert {old["id"], new["id"], maybe["id"]} <= set(got)                       # nothing filtered
+        o = got[old["id"]]
+        assert o["status"] == "active" and o["superseded_by"] == [new["id"]]
+        assert o.get("possibly_superseded_by") == [maybe["id"]]
+        assert "superseded_by" not in got[new["id"]] and "same_as" not in o and "conflicts_with" not in o
 
 
-async def test_below_threshold_kind_keeps_distribution(client, agent, pool, mode, decisions):
-    mode("shadow")
-    a = (await _remember(client, agent, [_atom("Untagged statement about Mira", D1, "day")]))["atoms"][0]
-    row = (await _rows(pool, "SELECT kind, kind_p, kind_probs FROM atoms WHERE id = $1", UUID(a["id"])))[0]
-    probs = json.loads(row["kind_probs"])
-    assert row["kind"] == "unknown" and row["kind_p"] == pytest.approx(0.5)
-    assert probs["state"] == pytest.approx(0.5) and probs["rule"] == pytest.approx(0.5 / 3, abs=1e-4)
+async def test_same_and_conflict_annotations_are_symmetric(client, agent, pool, mode, decisions):
+    mode("annotate")
+    a = (await _remember(client, agent, [_atom("Mira's pump uses 40 W [k:state]", D1, "day")]))["atoms"][0]
+    b = (await _remember(client, agent, [_atom("Mira's pump uses 55 W [k:state] [r:conflict]", D1, "day")]))["atoms"][0]
+    got = await _recent(client, agent)
+    assert got[a["id"]]["conflicts_with"] == [b["id"]] and got[b["id"]]["conflicts_with"] == [a["id"]]
+    c = (await _remember(client, agent, [_atom("Mira's pump uses 40 W again [k:state] [r:same]", D1, "day")]))["atoms"][0]
+    got = await _recent(client, agent)
+    assert c["id"] in got[a["id"]].get("same_as", []) + got[b["id"]].get("same_as", [])
+    assert got[c["id"]]["same_as"]
 
 
-async def test_shadow_lazy_distribution_in_inputs_not_written(client, agent, pool, mode, decisions):
-    mode("off")
+async def test_retired_and_legacy_edges_do_not_annotate(client, agent, pool, mode, decisions):
+    mode("annotate")
     old = (await _remember(client, agent, [_atom(OLD, D1, "day")]))["atoms"][0]
-    mode("shadow")
-    await _remember(client, agent, [_atom(NEW, D2, "day")])
-    inputs = json.loads((await _rows(pool, "SELECT inputs FROM relation_decisions WHERE old_atom_id = $1",
-                                     UUID(old["id"])))[0]["inputs"])
-    assert inputs["old_kind_probs"]["state"] == pytest.approx(0.95)
-    assert (await _rows(pool, "SELECT kind_probs FROM atoms WHERE id = $1", UUID(old["id"])))[0]["kind_probs"] is None
-
-
-async def test_enforce_persists_lazy_distribution(client, agent, pool, mode, decisions):
-    mode("off")
-    old = (await _remember(client, agent, [_atom(OLD, D1, "day")]))["atoms"][0]
-    mode("enforce")
-    await _remember(client, agent, [_atom(NEW, D2, "day")])
-    probs = json.loads((await _rows(pool, "SELECT kind_probs FROM atoms WHERE id = $1", UUID(old["id"])))[0]["kind_probs"])
-    assert probs["state"] == pytest.approx(0.95)
-
-
-@pytest.mark.parametrize("rule, expected", [("argmax", ("unrelated", "matrix")), ("marginal", ("replaces", None))])
-async def test_marginal_rule_on_the_store_path(client, agent, pool, mode, decisions, monkeypatch, rule, expected):
-    """Old atom: state 0.5 (unknown under argmax). Argmax: the unknown cell has no
-    replaces → unrelated. Marginal: P(allowed) ≈ 0.80 ≥ 0.60 → replaces."""
-    monkeypatch.setattr(settings, "relation_kind_rule", rule)
-    mode("shadow")
-    old = (await _remember(client, agent, [_atom("Mira resting heart rate baseline is 52", D1, "day")]))["atoms"][0]
-    new = (await _remember(client, agent, [_atom("Mira resting heart rate baseline is 54 [k:state] [r:replaces] [a] [c]",
-                                                 D2, "day")]))["atoms"][0]
-    d = (await _rows(pool, "SELECT final_relation, guard_fired FROM relation_decisions "
-                           "WHERE new_atom_id = $1 AND old_atom_id = $2", UUID(new["id"]), UUID(old["id"])))[0]
-    assert (d["final_relation"], d["guard_fired"]) == expected
+    new = (await _remember(client, agent, [_atom(NEW, D2, "day")]))["atoms"][0]
+    async with pool.acquire() as conn:
+        await conn.execute("UPDATE edges SET retired_at = now() WHERE decided_by = 'relation_v2'")
+        await conn.execute("INSERT INTO edges (source_id, target_id, edge_type, weight, decided_by) "
+                           "VALUES ($1, $2, 'supersedes', 0.9, 'legacy_lifecycle')", UUID(new["id"]), UUID(old["id"]))
+    got = await _recent(client, agent)
+    assert "superseded_by" not in got[old["id"]]

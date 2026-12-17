@@ -29,5 +29,12 @@
     ]
   },
   "xfail": null,
-  "note": "Phase 2: expected to resolve deterministically via the change question (observation/plan ‡)."
+  "note": "Phase 2: expected to resolve deterministically via the change question (observation/plan ‡).",
+  "xfail_at_rule": {
+    "matrix": {
+      "phase": "phase 2 close",
+      "strict": false,
+      "fix": "simple-rule behaviour: when the new atom's kind is unknown (p < 0.60) the as-built matrix blocks the model's replaces (p ~0.95) as possibly_replaces; passes under MNEMO_FIXTURE_DECISION_RULE=simple. Matrix live 2026-12-16: 3/5 pass."
+    }
+  }
 }

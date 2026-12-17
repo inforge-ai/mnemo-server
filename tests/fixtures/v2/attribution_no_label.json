@@ -19,5 +19,9 @@
       "the addressee"
     ]
   },
-  "xfail": null
+  "xfail": {
+    "phase": "decomposer limit (Phase 2 close, Tom 2026-12-16)",
+    "strict": false,
+    "fix": "decomposer, not a regression: the atom attributes the reindex to the speaker by name instead of keeping the subject. Fails 5/5 on the live build 9f72c42 and 5/5 on v2/phase2-close, 2026-12-16. Not investigated (Tom)."
+  }
 }

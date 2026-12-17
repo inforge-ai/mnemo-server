@@ -110,7 +110,6 @@ async def health_detailed(request: Request):
         "postgres_version": pg_version,
         "pgvector_version": pgvector_version,
         "config": {
-            "min_similarity": settings.duplicate_similarity_threshold,
             "decomposer": decomposer,
         },
     })

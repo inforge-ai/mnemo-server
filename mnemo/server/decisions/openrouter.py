@@ -118,7 +118,10 @@ class OpenRouterDecisions:
                                 data = resp.json()
                                 res.answers = data.get("answers") or {}
                                 res.model = data.get("model") or model
-                                res.cost = (data.get("usage") or {}).get("cost")
+                                usage = data.get("usage") or {}
+                                res.cost = usage.get("cost")
+                                res.input_tokens = usage.get("input_tokens", usage.get("prompt_tokens"))
+                                res.output_tokens = usage.get("output_tokens", usage.get("completion_tokens"))
                                 return res
                             res.errors.append(f"{model}: HTTP {resp.status_code}")
                             if not _transient(resp):

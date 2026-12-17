@@ -58,6 +58,7 @@ async def test_success_parses_answers_and_sends_zdr_only():
     rec = Recorder([httpx.Response(200, json=OK)])
     res = await client(rec).ask("STATE", Q)
     assert res.ok and res.model == "typesafe/jev-1.14-20261014" and res.cost == 0.00002 and res.attempts == 1
+    assert (res.input_tokens, res.output_tokens) == (40, 0)
     assert res.probabilities("relation") == {"same": 0.9, "unrelated": 0.1} and res.p_true("change") == 0.2
     body = rec.bodies[0]
     assert set(body) == {"model", "state", "questions", "provider"}

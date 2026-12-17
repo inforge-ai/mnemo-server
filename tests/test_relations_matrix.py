@@ -1,11 +1,29 @@
-"""v2 Phase 2: kind matrix and global guards (pure; docs/phase2-design.md §3)."""
+"""v2 Phase 2: kind matrix and global guards (pure; docs/phase2-design.md §3).
 
+The as-built "matrix" rule, kept for replaying the shadow decisions. Since the
+Phase 2 close a blocked same / replaces / conflict is possibly_* (never
+unrelated). The live "simple" rule is tested in test_relations_simple.py.
+"""
+
+import dataclasses
 from datetime import datetime, timezone
 
 import pytest
 
 from mnemo.server.services import relations as r
-from mnemo.server.services.relations import Answers, Side, Thresholds, decide, replay
+from mnemo.server.services.relations import Answers, Side, Thresholds
+
+
+def _m(th):
+    return dataclasses.replace(th or Thresholds(), rule="matrix")
+
+
+def decide(new, old, a, th=None):
+    return r.decide(new, old, a, _m(th))
+
+
+def replay(inputs, probs, th=None):
+    return r.replay(inputs, probs, _m(th))
 
 # Independent transcription of the spec's matrix (phase2-spec.md "The kind matrix"),
 # with Tom's 2026-11-24 change: state <-> observation symmetric, replaces only when
@@ -72,17 +90,17 @@ def test_every_cell_every_raw_choice(new, old, raw):
     elif raw in spec_cell(new, old):
         assert (d.final, d.guard) == (raw, None)
     else:
-        assert (d.final, d.guard) == ("unrelated", "matrix")      # refines p below threshold
+        assert (d.final, d.guard) == (r.POSSIBLY[raw], "matrix")   # blocked: possibly_*, never unrelated
 
 
-def test_downgrade_to_refines_when_refines_probable():
+def test_blocked_replaces_is_possibly_replaces_even_when_refines_probable():
     d = decide(side("plan"), side("state"), ans("replaces", p=0.6, refines=0.35), Thresholds(refines=0.3))
-    assert (d.final, d.guard) == ("refines", "matrix")
+    assert (d.final, d.guard) == ("possibly_replaces", "matrix")
 
 
 @pytest.mark.parametrize("kinds", [("unknown", "state"), ("state", "unknown"), ("unknown", "unknown")])
-@pytest.mark.parametrize("raw, final", [("replaces", "unrelated"), ("same", "unrelated"),
-                                        ("conflict", "unrelated"), ("refines", "refines")])
+@pytest.mark.parametrize("raw, final", [("replaces", "possibly_replaces"), ("same", "possibly_same"),
+                                        ("conflict", "possibly_conflict"), ("refines", "refines")])
 def test_unknown_kind_only_refines(kinds, raw, final):
     assert decide(side(kinds[0]), side(kinds[1]), ans(raw)).final == final
 
@@ -90,12 +108,12 @@ def test_unknown_kind_only_refines(kinds, raw, final):
 # ── † same subject + attribute + compatible origin ──
 def test_dagger_needs_same_attribute():
     d = decide(side("state"), side("state", D1), ans("replaces", attr=0.2))
-    assert (d.final, d.guard) == ("unrelated", "dagger")
+    assert (d.final, d.guard) == ("possibly_replaces", "dagger")
 
 
 def test_dagger_fails_on_two_specified_different_origins():
     d = decide(side("state", origin="measurement"), side("state", D1, origin="user_stated"), ans("replaces"))
-    assert (d.final, d.guard) == ("unrelated", "dagger")
+    assert (d.final, d.guard) == ("possibly_replaces", "dagger")
 
 
 @pytest.mark.parametrize("o_new, o_old", [("unspecified", "measurement"), ("user_stated", "unspecified"),
@@ -108,14 +126,14 @@ def test_dagger_unspecified_is_a_wildcard(o_new, o_old):
 # ── ‡ the change question ──
 def test_ddagger_reading_against_baseline_is_not_a_change():
     d = decide(side("observation"), side("state", D1), ans("replaces", change=0.1))
-    assert (d.final, d.guard) == ("unrelated", "ddagger_attr")
+    assert (d.final, d.guard) == ("possibly_replaces", "ddagger_attr")
 
 
 @pytest.mark.parametrize("new_kind, old_kind", [("observation", "state"), ("state", "observation")])
 @pytest.mark.parametrize("change, attr, ok", [(0.9, 0.9, True), (0.1, 0.9, False), (0.9, 0.1, False), (0.1, 0.1, False)])
 def test_state_observation_symmetric_needs_change_and_same_attribute(new_kind, old_kind, change, attr, ok):
     d = decide(side(new_kind), side(old_kind, D1), ans("replaces", change=change, attr=attr))
-    assert (d.final, d.guard) == (("replaces", None) if ok else ("unrelated", "ddagger_attr"))
+    assert (d.final, d.guard) == (("replaces", None) if ok else ("possibly_replaces", "ddagger_attr"))
 
 
 @pytest.mark.parametrize("new_kind, old_kind", [("observation", "state"), ("state", "observation")])
@@ -141,12 +159,12 @@ def test_ddagger_planned_then_done():
 ])
 def test_section_needs_same_event_day(new, old, why):
     d = decide(new, old, ans("replaces"))
-    assert (d.final, d.guard) == ("unrelated", "section"), why
+    assert (d.final, d.guard) == ("possibly_replaces", "section"), why
 
 
 def test_section_needs_correction():
     d = decide(side("observation"), side("observation"), ans("replaces", corr=0.2))
-    assert (d.final, d.guard) == ("unrelated", "section")
+    assert (d.final, d.guard) == ("possibly_replaces", "section")
 
 
 def test_section_correction_replaces():
@@ -157,7 +175,7 @@ def test_section_correction_replaces():
 @pytest.mark.parametrize("raw, p", [("replaces", 0.79), ("same", 0.84), ("conflict", 0.59)])
 def test_threshold(raw, p):
     d = decide(side("state"), side("state", D1), ans(raw, p=p))
-    assert (d.final, d.guard) == ("unrelated", "threshold")
+    assert (d.final, d.guard) == (r.POSSIBLY[raw], "threshold")
 
 
 def test_thresholds_are_configurable():
@@ -232,7 +250,7 @@ def test_replay_reapplies_the_kind_threshold():
     inputs = {"new": new.to_json(), "old": side("state", D1).to_json(),
               "new_kind_top": "state", "new_kind_p": 0.7, "old_kind_stored": "state"}
     probs = {"relation": a.relation, "change": a.change, "same_attribute": a.same_attribute, "correction": a.correction}
-    assert replay(inputs, probs, Thresholds(kind=0.8)).final == "unrelated"
+    assert replay(inputs, probs, Thresholds(kind=0.8)).final == "possibly_replaces"
     assert replay(inputs, probs, Thresholds(kind=0.6)).final == "replaces"
 
 
@@ -244,7 +262,7 @@ def test_replay_reapplies_the_kind_threshold():
 ])
 def test_same_between_observations_needs_one_event_day(new, old, ok):
     d = decide(new, old, ans("same"))
-    assert (d.final, d.guard) == (("same", None) if ok else ("unrelated", "same_observation"))
+    assert (d.final, d.guard) == (("same", None) if ok else ("possibly_same", "same_observation"))
 
 
 def test_same_for_states_restated_later_is_allowed():
